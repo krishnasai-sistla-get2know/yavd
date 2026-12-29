@@ -1,0 +1,516 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
+    <title>Mp4 Stream Download — YAVD</title>
+    <link rel="shortcut icon" href="/images/logo.ico" type="image/x-icon">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/bootstrap-icons/1.13.1/font/bootstrap-icons.min.css" integrity="sha384-CK2SzKma4jA5H/MXDUU7i1TqZlCFaD4T01vtyDFvPlD97JQyS+IsSh1nI2EFbpyk" crossorigin="anonymous">
+    <link rel="stylesheet" href="/css/app.css?v=2">
+    <style>
+        /* Page-specific bits (shared styling lives in /css/app.css). */
+        #ext-badge { flex: 0 0 auto; align-self: center; }
+
+        /* Copy toast — monochrome */
+        #copy-toast {
+            position: fixed; top: 76px; left: 50%; transform: translateX(-50%) translateY(-8px);
+            z-index: 1080; display: flex; align-items: center; gap: 8px;
+            padding: 10px 18px; border-radius: 10px; background: #14161a; color: #fff;
+            font-size: .88rem; font-weight: 600; box-shadow: 0 10px 30px rgba(16, 18, 22, .35);
+            opacity: 0; pointer-events: none; transition: opacity .2s ease, transform .2s ease;
+        }
+        #copy-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+        /* No-selection / empty state card */
+        .dl-empty {
+            display: flex; flex-direction: column; align-items: center; text-align: center;
+            gap: 14px; padding: 40px 20px; margin-top: 8px;
+            border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2);
+        }
+        .dl-empty > i { font-size: 2.4rem; color: var(--ink-300); }
+        .dl-empty p { margin: 0; color: var(--text-muted); line-height: 1.6; max-width: 46ch; }
+
+        #actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+        #detail { margin-top: 6px; font-size: .8rem; }
+        .vf-url-item { cursor: pointer; }
+        .vf-url-link { cursor: pointer; color: var(--ink-800); text-decoration: none; }
+        .vf-url-link:hover { color: var(--text); }
+    </style>
+</head>
+
+<body>
+    <nav class="navbar navbar-expand-lg vf-navbar fixed-top">
+        <div class="container">
+            <a class="navbar-brand vf-navbar-brand" href="/">
+                <img src="/images/logo.svg" alt="YAVD" width="32" height="32" class="me-2">
+                <span class="vf-brand-name">YAVD</span>
+            </a>
+            <button class="navbar-toggler border-0 p-1 ms-2 order-3" type="button" data-bs-toggle="collapse"
+                data-bs-target="#navbarMain" aria-controls="navbarMain" aria-expanded="false"
+                aria-label="Toggle navigation">
+                <i class="bi bi-list fs-3"></i>
+            </button>
+            <div class="collapse navbar-collapse order-4 order-lg-2" id="navbarMain">
+                <ul class="navbar-nav ms-auto align-items-lg-center gap-1 mt-3 mt-lg-0">
+                    <li class="nav-item">
+                        <a class="nav-link" href="/#features">How It Works</a>
+                    </li>
+                    <li class="nav-item ms-lg-2 mt-2 mt-lg-0">
+                        <a class="btn btn-primary btn-sm px-3 py-2 fw-semibold" href="/#url-form">
+                            <i class="bi bi-play-circle me-1"></i> Fetch a Video
+                        </a>
+                    </li>
+                </ul>
+            </div>
+        </div>
+    </nav>
+
+    <main class="container">
+        <div id="stream-download-page">
+            <h2>Mp4 Stream Download</h2>
+            <p class="subtitle" id="subtitle">Download the selected video into a playable MP4 file on your device</p>
+
+            <div class="url-row google-anno-skip">
+                <span class="vf-url-badge vf-badge-mp4" id="ext-badge" hidden>MP4</span>
+                <input type="text" id="video-url" readonly class="url-copy" placeholder="Loading video details…"
+                    title="Click to copy video URL">
+            </div>
+
+            <div id="no-selection" class="dl-empty" hidden>
+                <i class="bi bi-search"></i>
+                <p id="no-selection-msg">No video selected. Fetch a video first, then click Download.</p>
+                <a class="btn btn-primary" href="/#url-form"><i class="bi bi-play-circle me-1"></i> Fetch a Video</a>
+            </div>
+
+            <div id="download-area" hidden>
+                <div class="mux-server-badge" id="server-badge" hidden>Server processing</div>
+                <p class="status" id="status">Connecting…</p>
+                <div class="progress-wrap" id="progress-wrap" hidden>
+                    <div class="progress-bar" id="fill" style="width:0%"></div>
+                </div>
+                <p class="status" id="detail"></p>
+                <div id="actions" hidden></div>
+            </div>
+        </div>
+
+        <!-- Detected Videos (handoff list: pick another video right here) -->
+        <div class="vf-videolist-panel mt-4 mb-5">
+            <div class="vf-videolist-panel-header">
+                <i class="bi bi-collection-play me-1"></i>
+                Detected Videos
+                <span class="vf-sidebar-count" id="video-count">0</span>
+                <span class="vf-videolist-hint" id="list-hint">Browse a page on the home screen to detect videos.</span>
+            </div>
+            <div class="vf-filter-row" id="filter-row" hidden></div>
+            <div class="vf-sidebar-list" id="video-list"></div>
+        </div>
+    </main>
+
+    <footer class="vf-footer">
+        <div class="container">
+            <div class="row g-4">
+                <div class="col-md-5">
+                    <div class="vf-footer-logo">YAVD</div>
+                    <p class="vf-footer-desc mt-2">Paste any URL and download videos from any website. No registration,
+                        no software needed.</p>
+                </div>
+                <div class="col-md-2">
+                    <h6 class="text-white fw-semibold mb-3">Product</h6>
+                    <ul class="list-unstyled mb-0">
+                        <li class="mb-2"><a href="/#features" class="vf-footer-link">How It Works</a></li>
+                        <li class="mb-2"><a href="/#url-form" class="vf-footer-link">Fetch a Video</a></li>
+                    </ul>
+                </div>
+            </div>
+            <hr class="vf-footer-divider">
+            <div class="d-flex flex-column flex-sm-row justify-content-between align-items-center gap-2">
+                <p class="text-muted small mb-0">© 2026 YAVD. All rights reserved.</p>
+            </div>
+        </div>
+    </footer>
+
+    <div id="copy-toast"><i class="bi bi-check-circle-fill"></i> Video URL copied to clipboard.</div>
+
+    <!-- cdnjs (pinned by version + SRI); polyfill must load before Ws.browser.js. -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/bootstrap/5.1.3/js/bootstrap.bundle.min.js" integrity="sha384-ka7Sk0Gln4gmtz2MlQnikT1wXgYsOg+OMhuP+IlRH9sENBO0LRn5q+8nbTov4+1p" crossorigin="anonymous"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-polyfill/6.26.0/polyfill.min.js" integrity="sha384-Ui1pvNxCzO7LqnfgsWJ2ndsgpJPrWVTg7DCIag+do29np24E7Jyy6A09M3JUuLQf" crossorigin="anonymous"></script>
+    <script src="/js/Ws.browser.js"></script>
+    <script>
+        (function () {
+            'use strict';
+
+            function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+            function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+
+            var uid = lsGet('video_downloader:uid');
+            var id = lsGet('video_downloader:download');
+
+            var elExtBadge = document.getElementById('ext-badge');
+            var elSubtitle = document.getElementById('subtitle');
+            var elUrl = document.getElementById('video-url');
+            var elNoSel = document.getElementById('no-selection');
+            var elNoSelMsg = document.getElementById('no-selection-msg');
+            var elArea = document.getElementById('download-area');
+            var elServerBadge = document.getElementById('server-badge');
+            var elStatus = document.getElementById('status');
+            var elProgressWrap = document.getElementById('progress-wrap');
+            var elFill = document.getElementById('fill');
+            var elDetail = document.getElementById('detail');
+            var elActions = document.getElementById('actions');
+            var elList = document.getElementById('video-list');
+            var elCount = document.getElementById('video-count');
+            var elHint = document.getElementById('list-hint');
+            var elFilterRow = document.getElementById('filter-row');
+            var elToast = document.getElementById('copy-toast');
+
+            var video = null;
+            var toastTimer = null;
+
+            // ---- formatting helpers ----------------------------------------------------
+            function fmtSize(bytes) {
+                bytes = Number(bytes) || 0;
+                if (!bytes) return '';
+                if (bytes >= 1e9) return (bytes / 1e9).toFixed(1) + ' GB';
+                if (bytes >= 1e6) return (bytes / 1e6).toFixed(1) + ' MB';
+                if (bytes >= 1e3) return Math.round(bytes / 1e3) + ' KB';
+                return bytes + ' B';
+            }
+            function fmtDuration(sec) {
+                sec = Math.round(Number(sec) || 0);
+                if (!sec) return '';
+                var m = Math.floor(sec / 60), s = sec % 60;
+                return m + ':' + (s < 10 ? '0' : '') + s;
+            }
+            function isHls(v) { return !!v && (v.ext === 'hls' || v.ext === 'm3u8'); }
+            function downloadPath(v) { return isHls(v) ? '/download-hls' : '/download-mp4'; }
+
+            // ---- toast -----------------------------------------------------------------
+            function showToast() {
+                elToast.classList.add('show');
+                clearTimeout(toastTimer);
+                toastTimer = setTimeout(function () { elToast.classList.remove('show'); }, 1800);
+            }
+
+            // ---- copy video URL ----------------------------------------------------------
+            function fallbackCopy(text) {
+                var ta = document.createElement('textarea');
+                ta.value = text;
+                ta.style.position = 'fixed';
+                ta.style.opacity = '0';
+                document.body.appendChild(ta);
+                ta.select();
+                try { document.execCommand('copy'); } catch (e) {}
+                document.body.removeChild(ta);
+            }
+            elUrl.addEventListener('click', function () {
+                if (!video) return;
+                var text = video.display_url || video.url || '';
+                if (!text) return;
+                var done = function () {
+                    elUrl.classList.add('url-copied');
+                    setTimeout(function () { elUrl.classList.remove('url-copied'); }, 1200);
+                    showToast();
+                };
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    navigator.clipboard.writeText(text).then(done, function () { fallbackCopy(text); done(); });
+                } else { fallbackCopy(text); done(); }
+            });
+
+            // ---- detected-videos list (handoff: pick another video) ----------------------
+            var allVideos = [];
+            var filterExt = '';
+
+            function loadList() {
+                try {
+                    var raw = lsGet('video_downloader:videos');
+                    var arr = raw ? JSON.parse(raw) : [];
+                    allVideos = Array.isArray(arr) ? arr.filter(function (v) { return v && v.id && v.url; }) : [];
+                } catch (e) { allVideos = []; }
+                renderList();
+            }
+
+            function buildItem(v) {
+                var item = document.createElement('div');
+                item.className = 'vf-url-item';
+
+                var meta = document.createElement('div');
+                meta.className = 'vf-url-meta';
+
+                var badge = document.createElement('span');
+                var ext = String(v.ext || '').toLowerCase();
+                badge.className = 'vf-url-badge vf-badge-' + ext;
+                badge.textContent = ext ? ext.toUpperCase() : '?';
+                meta.appendChild(badge);
+
+                if (v.ad) {
+                    var ad = document.createElement('span');
+                    ad.className = 'vf-url-badge vf-badge-ad';
+                    ad.textContent = 'Ad';
+                    ad.title = 'This looks like an advertisement';
+                    meta.appendChild(ad);
+                }
+                if (v.quality) {
+                    var q = document.createElement('span');
+                    q.className = 'vf-url-badge vf-badge-quality';
+                    q.textContent = v.quality;
+                    meta.appendChild(q);
+                }
+                var size = fmtSize(v.estimate_size);
+                if (size) {
+                    var s = document.createElement('span');
+                    s.className = 'vf-url-badge vf-badge-size';
+                    s.textContent = size;
+                    meta.appendChild(s);
+                }
+                var dur = fmtDuration(v.duration);
+                if (dur) {
+                    var d = document.createElement('span');
+                    d.className = 'vf-url-badge vf-badge-duration';
+                    d.innerHTML = '<i class="bi bi-clock"></i> ' + dur;
+                    meta.appendChild(d);
+                }
+
+                var body = document.createElement('div');
+                body.className = 'vf-url-body';
+
+                var thumbWrap = document.createElement('div');
+                thumbWrap.className = 'vf-url-thumb-wrap';
+                thumbWrap.title = 'Select video to download';
+                var img = document.createElement('img');
+                img.className = 'vf-url-thumb';
+                img.alt = '';
+                img.src = v.thumbnail || '/images/blank.jpeg';
+                img.addEventListener('error', function () { img.src = '/images/blank.jpeg'; });
+                var play = document.createElement('div');
+                play.className = 'vf-thumb-play';
+                play.innerHTML = '<i class="bi bi-cloud-arrow-down-fill"></i>';
+                thumbWrap.appendChild(img);
+                thumbWrap.appendChild(play);
+                thumbWrap.addEventListener('click', function () { handoff(v); });
+
+                var link = document.createElement('a');
+                link.className = 'vf-url-link';
+                link.title = v.url;
+                var u = String(v.url);
+                link.textContent = u.length > 70 ? u.slice(0, 70) + '…' : u;
+                link.addEventListener('click', function (ev) { ev.preventDefault(); handoff(v); });
+
+                body.appendChild(thumbWrap);
+                body.appendChild(link);
+                item.appendChild(meta);
+                item.appendChild(body);
+                return item;
+            }
+
+            function renderList() {
+                elCount.textContent = String(allVideos.length);
+                elHint.hidden = allVideos.length > 0;
+                elList.innerHTML = '';
+
+                if (!allVideos.length) {
+                    var empty = document.createElement('div');
+                    empty.className = 'vf-sidebar-empty';
+                    empty.innerHTML = '<i class="bi bi-reception-4 fs-2 d-block mb-2 opacity-25"></i>No videos detected yet.';
+                    elList.appendChild(empty);
+                    elFilterRow.hidden = true;
+                    return;
+                }
+
+                // Type filter pills (All + each ext present)
+                var exts = [];
+                allVideos.forEach(function (v) {
+                    var e = String(v.ext || '').toLowerCase();
+                    if (e && exts.indexOf(e) === -1) exts.push(e);
+                });
+                elFilterRow.innerHTML = '';
+                if (exts.length > 1) {
+                    elFilterRow.hidden = false;
+                    var label = document.createElement('span');
+                    label.className = 'vf-filter-label';
+                    label.textContent = 'Type';
+                    elFilterRow.appendChild(label);
+                    var mkPill = function (text, val) {
+                        var b = document.createElement('button');
+                        b.type = 'button';
+                        b.className = 'vf-filter-pill' + (filterExt === val ? ' active' : '');
+                        b.textContent = text;
+                        b.addEventListener('click', function () { filterExt = val; renderList(); });
+                        return b;
+                    };
+                    elFilterRow.appendChild(mkPill('All', ''));
+                    exts.forEach(function (e) { elFilterRow.appendChild(mkPill(e.toUpperCase(), e)); });
+                } else {
+                    elFilterRow.hidden = true;
+                }
+
+                var shown = allVideos.filter(function (v) { return !filterExt || String(v.ext || '').toLowerCase() === filterExt; });
+                if (!shown.length) {
+                    var none = document.createElement('div');
+                    none.className = 'vf-sidebar-empty';
+                    none.textContent = 'No videos match this filter.';
+                    elList.appendChild(none);
+                    return;
+                }
+                shown.forEach(function (v) { elList.appendChild(buildItem(v)); });
+            }
+
+            // Re-handoff: set the selection and reload the download page for that video.
+            function handoff(v) {
+                lsSet('video_downloader:download', v.id);
+                window.location.href = downloadPath(v);
+            }
+
+            // ---- states ------------------------------------------------------------------
+            function showNoSelection(msg) {
+                elArea.hidden = true;
+                elNoSel.hidden = false;
+                if (msg) elNoSelMsg.textContent = msg;
+                elUrl.value = '';
+                elUrl.placeholder = 'No video selected';
+                elExtBadge.hidden = true;
+            }
+
+            function actionLink(href, html, primary) {
+                var a = document.createElement('a');
+                a.className = 'btn ' + (primary ? 'btn-primary' : 'btn-outline-secondary');
+                a.href = href;
+                a.innerHTML = html;
+                return a;
+            }
+
+            function showActions(kind) {
+                elActions.innerHTML = '';
+                elActions.hidden = false;
+                if (kind === 'done') {
+                    elActions.appendChild(actionLink(
+                        '/api/mux-stream/' + encodeURIComponent(uid) + '/' + encodeURIComponent(id),
+                        '<i class="bi bi-download me-1"></i> Download file', true));
+                } else {
+                    var retry = document.createElement('button');
+                    retry.type = 'button';
+                    retry.className = 'btn btn-primary';
+                    retry.innerHTML = '<i class="bi bi-arrow-clockwise me-1"></i> Try again';
+                    retry.addEventListener('click', function () { window.location.reload(); });
+                    elActions.appendChild(retry);
+                }
+                elActions.appendChild(actionLink('/', '<i class="bi bi-collection me-1"></i> Choose another video', false));
+            }
+
+            function showError(msg) {
+                elStatus.textContent = msg || 'Something went wrong.';
+                elStatus.classList.add('error');
+                elFill.classList.remove('indeterminate');
+                elFill.style.width = '100%';
+                elFill.style.background = '#33373f';
+                elServerBadge.hidden = true;
+                showActions('error');
+            }
+
+            // ---- download flow -----------------------------------------------------------
+            function startDownload() {
+                var ws = new adonis.Ws();
+                var started = false;
+
+                var sub = ws.subscribe('download:' + uid);
+
+                sub.on('progress', function (e) {
+                    e = e || {};
+                    elProgressWrap.hidden = false;
+                    elServerBadge.hidden = false;
+                    if (e.indeterminate) {
+                        elFill.classList.add('indeterminate');
+                        elFill.style.width = '';
+                    } else {
+                        elFill.classList.remove('indeterminate');
+                        var pct = Number(e.pct) || 0;
+                        elFill.style.width = Math.max(0, Math.min(100, pct)) + '%';
+                    }
+                    elStatus.textContent = e.phase || 'Processing…';
+                    elStatus.classList.remove('error');
+                    var detail = '';
+                    if (e.elapsed_str && e.total_str) detail = e.elapsed_str + ' / ' + e.total_str;
+                    else if (e.elapsed_str) detail = e.elapsed_str + ' processed';
+                    elDetail.textContent = detail;
+                });
+
+                sub.on('done', function () {
+                    elProgressWrap.hidden = false;
+                    elFill.classList.remove('indeterminate');
+                    elFill.style.width = '100%';
+                    elServerBadge.hidden = true;
+                    elStatus.textContent = 'Processing complete — starting download…';
+                    elDetail.textContent = '';
+                    showActions('done');
+                    window.setTimeout(function () {
+                        window.location.href = '/api/mux-stream/' + encodeURIComponent(uid) + '/' + encodeURIComponent(id);
+                    }, 400);
+                });
+
+                sub.on('error', function (e) {
+                    showError((e && e.message) || 'The server could not process this video.');
+                });
+
+                ws.on('open', function () {
+                    if (started) return;
+                    started = true;
+                    elStatus.textContent = 'Starting…';
+                    elServerBadge.hidden = false;
+                    elProgressWrap.hidden = false;
+                    elFill.classList.add('indeterminate');
+                    fetch('/api/mux-proxy/' + encodeURIComponent(uid) + '/' + encodeURIComponent(id) +
+                        '?source_url=' + encodeURIComponent(video.url), { cache: 'no-store' })
+                        .then(function (r) {
+                            if (!r.ok) throw new Error('mux-proxy failed');
+                        })
+                        .catch(function () {
+                            showError('Could not start the download job on the server.');
+                        });
+                });
+
+                ws.on('error', function () {
+                    elStatus.textContent = 'Connection lost — retrying…';
+                });
+
+                ws.connect();
+            }
+
+            // ---- boot --------------------------------------------------------------------
+            loadList();
+
+            if (!uid || !id) {
+                showNoSelection('No video selected. Fetch a video first, then click Download.');
+                return;
+            }
+
+            fetch('/api/video/' + encodeURIComponent(uid) + '/' + encodeURIComponent(id), { cache: 'no-store' })
+                .then(function (r) { return r.json(); })
+                .then(function (j) {
+                    var v = j && j.data && j.data.video;
+                    if (!v || !v.url) throw new Error('Video not found');
+                    video = v;
+                    elNoSel.hidden = true;
+                    elArea.hidden = false;
+                    elUrl.value = v.display_url || v.url;
+                    // Never show a server-script filename ("remote_control.php") as the
+                    // title — keep in sync with detect.js SCRIPT_EXT_RE.
+                    var title = String(v.title || '').trim();
+                    if (/\.(php\d?|phtml|asp|aspx|asmx|ashx|jsp|jspx|cgi|pl|py|sh|cfm|do|action|shtml|html?|xml)$/i.test(title)) {
+                        title = '';
+                    }
+                    elSubtitle.textContent = title || (v.domain ? 'Video from ' + v.domain : '') || v.display_url || v.url;
+                    if (v.ext) {
+                        elExtBadge.hidden = false;
+                        elExtBadge.className = 'vf-url-badge ' + (isHls(v) ? 'vf-badge-hls' : 'vf-badge-mp4');
+                        elExtBadge.textContent = isHls(v) ? 'HLS → MP4' : 'MP4';
+                    }
+                    startDownload();
+                })
+                .catch(function () {
+                    showNoSelection('This video is no longer available. Fetch a new video to download it.');
+                });
+        })();
+    </script>
+</body>
+
+</html>

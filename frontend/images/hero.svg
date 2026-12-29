@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" role="img" aria-label="Virtual browser detecting and downloading a video">
+  <!-- backdrop -->
+  <rect width="640" height="360" rx="18" fill="#f5f6f8"/>
+  <circle cx="560" cy="60" r="90" fill="#eceef1"/>
+  <circle cx="70" cy="310" r="70" fill="#eceef1"/>
+
+  <!-- browser window -->
+  <rect x="70" y="46" width="430" height="252" rx="12" fill="#ffffff" stroke="#d6d9de" stroke-width="1.5"/>
+  <!-- top bar -->
+  <path d="M70 58a12 12 0 0 1 12-12h406a12 12 0 0 1 12 12v22H70z" fill="#eceef1"/>
+  <circle cx="92" cy="69" r="5" fill="#b3b8c0"/>
+  <circle cx="110" cy="69" r="5" fill="#d6d9de"/>
+  <circle cx="128" cy="69" r="5" fill="#d6d9de"/>
+  <rect x="150" y="60" width="240" height="18" rx="9" fill="#ffffff" stroke="#d6d9de"/>
+  <rect x="160" y="67" width="90" height="4" rx="2" fill="#b3b8c0"/>
+
+  <!-- video area -->
+  <rect x="94" y="102" width="382" height="172" rx="8" fill="#14161a"/>
+  <circle cx="285" cy="188" r="34" fill="#f5f6f8"/>
+  <g transform="translate(218 128) scale(2)">
+    <path d="M24 20.5c0-1.6 1.7-2.6 3.1-1.8l16.4 9.5c1.4.8 1.4 2.8 0 3.6L27.1 41.3c-1.4.8-3.1-.2-3.1-1.8z" fill="#14161a"/>
+  </g>
+  <!-- scrubber -->
+  <rect x="114" y="256" width="342" height="5" rx="2.5" fill="#33373f"/>
+  <rect x="114" y="256" width="150" height="5" rx="2.5" fill="#8b919b"/>
+
+  <!-- detected-stream chip -->
+  <rect x="330" y="116" width="132" height="26" rx="13" fill="#22252b"/>
+  <circle cx="345" cy="129" r="4" fill="#8b919b"/>
+  <rect x="356" y="126" width="70" height="6" rx="3" fill="#8b919b"/>
+
+  <!-- download badge -->
+  <circle cx="500" cy="252" r="46" fill="#14161a"/>
+  <circle cx="500" cy="252" r="46" fill="none" stroke="#ffffff" stroke-width="3" stroke-opacity=".15"/>
+  <path d="M500 230v30m0 0l-12-12m12 12l12-12" stroke="#f5f6f8" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <rect x="476" y="272" width="48" height="5" rx="2.5" fill="#f5f6f8"/>
+</svg>

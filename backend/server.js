@@ -1,0 +1,518 @@
+'use strict';
+
+/**
+ * Local Video Downloader backend.
+ *
+ * Implements the full
+ * backend contract the frontend expects (js/disk.js):
+ *
+ *   GET  /api/assign-worker          -> plain-text worker origin
+ *   GET  /api/video/<uid>/<id>       -> {status:"ok",data:{video}}
+ *   POST /api/stat/<uid>/<action>    -> {status:"ok"}
+ *   GET  /api/storage                -> {status:"ok",data:{used_bytes,limit_bytes,used_percent,available_bytes}}
+ *   GET  /api/folders                -> {status:"ok",data:[]}
+ *   GET  /api/me                     -> {status:"ok",data:{user}}
+ *   POST /api/error-report           -> {status:"ok"}
+ *   GET  /api/video-stream/<uid>/<id>-> passthrough media / HLS hint page
+ *   GET  /api/mux-proxy/<uid>/<id>   -> start ffmpeg job
+ *   GET  /api/mux-stream/<uid>/<id>  -> download the muxed file
+ *   GET  /download-hls, /download-mp4-> download progress page
+ *   WS   /adonis-ws                  -> adonis-websocket packet protocol
+ *
+ * Single port => same origin for static, API and WS (no CORS, no ?worker= pin).
+ */
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { once } = require('events');
+
+const config = require('./lib/config');
+const store = require('./lib/store');
+const browserWorker = require('./browserWorker');
+const mux = require('./mux');
+const auth = require('./lib/auth');
+const urlSafety = require('./lib/urlSafety');
+const logger = require('./lib/logger');
+const { serveStatic } = require('./lib/static');
+const wsServer = require('./lib/wsServer');
+
+const PORT = config.PORT;
+const ORIGIN = config.PUBLIC_ORIGIN;
+const ROOT = config.STATIC_ROOT;
+const DOWNLOAD_PAGE = path.join(__dirname, 'index.html');
+const STORAGE_LIMIT_BYTES = config.storageLimitBytes;
+const USER_AGENT = config.USER_AGENT;
+const STARTED_AT = Date.now();
+
+// Per-IP rate limiting (sliding window, in-memory).
+const rateBuckets = new Map(); // ip -> {window, count}
+function rateAllowed(ip, limit) {
+  const now = Date.now();
+  const window = Math.floor(now / 60000);
+  let b = rateBuckets.get(ip);
+  if (!b || b.window !== window) { b = { window, count: 0 }; rateBuckets.set(ip, b); }
+  if (b.count >= limit) return false;
+  b.count++;
+  return true;
+}
+
+// Optional session-token check: when an X-Session-Token header is
+// present it must verify for this uid; absence keeps the legacy
+// bare-UID flow working.
+function tokenOk(req, uid) {
+  const t = req.headers['x-session-token'];
+  if (!t) return true;
+  return auth.verifyToken(uid, t);
+}
+
+
+// ---- helpers -----------------------------------------------------------------
+
+function sendJson(res, code, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(body),
+    'cache-control': 'no-store',
+  });
+  res.end(body);
+}
+
+function sendText(res, code, text, type) {
+  res.writeHead(code, {
+    'content-type': (type || 'text/plain') + '; charset=utf-8',
+    'cache-control': 'no-store',
+  });
+  res.end(text);
+}
+
+function sendHtml(res, code, html) {
+  res.writeHead(code, {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+  });
+  res.end(html);
+}
+
+function sanitizeFilename(name) {
+  let s = String(name || '')
+    .replace(/[^\w.\- ]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 100);
+  s = s.replace(/\.mp4$/i, '');
+  return s || 'video';
+}
+
+function readBody(req, limit) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) {
+        req.destroy();
+        resolve(Buffer.alloc(0));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', () => resolve(Buffer.alloc(0)));
+  });
+}
+
+// storage usage (cached directory scan)
+let storageCache = { at: 0, bytes: 0 };
+function storageUsed() {
+  const now = Date.now();
+  if (now - storageCache.at < 5000) return storageCache.bytes;
+  let total = 0;
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (_) {
+      return;
+    }
+    for (const e of entries) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (e.isFile()) {
+        try {
+          total += fs.statSync(p).size;
+        } catch (_) {}
+      }
+    }
+  };
+  walk(mux.DOWNLOADS_DIR);
+  storageCache = { at: now, bytes: total };
+  return total;
+}
+
+// ---- media passthrough (preview) ------------------------------------------------
+
+const HLS_HINT_HTML =
+  '<!DOCTYPE html><html><head><meta charset="utf-8"><style>' +
+  'body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;' +
+  'background:#0b1220;color:#e2e8f0;font-family:system-ui,sans-serif;text-align:center;padding:24px}' +
+  '.box{max-width:420px}h2{margin:0 0 10px;font-size:1.1rem}p{color:#94a3b8;font-size:.9rem;line-height:1.5;margin:0}' +
+  '</style></head><body><div class="box"><h2>HLS stream detected</h2>' +
+  '<p>Browsers cannot play an M3U8 stream inline. Use the <b>Download</b> button for this ' +
+  'video &mdash; it will be converted to a single MP4 file.</p></div></body></html>';
+
+async function handleVideoStream(req, res, uid, id) {
+  const video = store.get(uid, id);
+  if (!video) return sendJson(res, 404, { status: 'error', message: 'Video not found' });
+
+  if (video.ext === 'hls') {
+    if (video.demuxed) {
+      const file = mux.getOutFile(uid, id);
+      if (file) {
+        res.writeHead(302, { location: '/api/mux-stream/' + uid + '/' + id });
+        return res.end();
+      }
+    }
+    return sendHtml(res, 200, HLS_HINT_HTML);
+  }
+
+  const target = video.url;
+  if (!target) return sendJson(res, 404, { status: 'error', message: 'No source URL' });
+  try {
+    await urlSafety.assertPublicUrl(target);
+  } catch (_) {
+    return sendJson(res, 400, { status: 'error', message: 'Blocked source URL' });
+  }
+
+  const headers = { 'user-agent': USER_AGENT, accept: '*/*' };
+  if (req.headers.range) headers.range = String(req.headers.range);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
+  let upstream;
+  try {
+    upstream = await fetch(target, { headers, redirect: 'follow', signal: ctrl.signal });
+  } catch (err) {
+    clearTimeout(timer);
+    return sendJson(res, 502, { status: 'error', message: 'Upstream fetch failed' });
+  }
+  clearTimeout(timer);
+
+  const outHeaders = {};
+  for (const name of [
+    'content-type', 'content-length', 'content-range', 'accept-ranges',
+    'cache-control', 'expires', 'etag', 'last-modified', 'content-disposition',
+  ]) {
+    const v = upstream.headers.get(name);
+    if (v) outHeaders[name] = v;
+  }
+  res.writeHead(upstream.status, outHeaders);
+  if (req.method === 'HEAD') return res.end();
+
+  try {
+    const reader = upstream.body.getReader();
+    res.on('close', () => {
+      try {
+        reader.cancel();
+      } catch (_) {}
+    });
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.length) {
+        if (!res.write(Buffer.from(value))) await once(res, 'drain');
+      }
+    }
+    res.end();
+  } catch (err) {
+    res.destroy();
+  }
+}
+
+// ---- muxed file download (Range-aware) ------------------------------------------
+
+function streamFileWithRange(req, res, filePath, filename, contentType, onFullDelivered) {
+  let st;
+  try {
+    st = fs.statSync(filePath);
+  } catch (_) {
+    return sendJson(res, 404, { status: 'error', message: 'File not found' });
+  }
+  const total = st.size;
+  const headers = {
+    'content-type': contentType,
+    'accept-ranges': 'bytes',
+    'content-disposition': 'attachment; filename="' + filename.replace(/"/g, '') + '"',
+    'cache-control': 'no-store',
+  };
+  const range = req.headers.range;
+  let start = 0;
+  let end = total - 1;
+  let full = true;
+  if (range) {
+    const m = String(range).match(/bytes=(\d*)-(\d*)/);
+    if (m) {
+      if (m[1]) start = Number(m[1]);
+      if (m[2]) end = Number(m[2]);
+      if (!m[1] && m[2]) start = Math.max(0, total - Number(m[2]));
+    }
+    if (start > end || start >= total) {
+      res.writeHead(416, { 'content-range': 'bytes */' + total });
+      return res.end();
+    }
+    end = Math.min(end, total - 1);
+    full = start === 0 && end === total - 1;
+    res.writeHead(206, Object.assign(headers, {
+      'content-length': end - start + 1,
+      'content-range': 'bytes ' + start + '-' + end + '/' + total,
+    }));
+  } else {
+    res.writeHead(200, Object.assign(headers, { 'content-length': total }));
+  }
+  if (req.method === 'HEAD') return res.end();
+  const stream = fs.createReadStream(filePath, { start, end });
+  stream.on('error', () => res.destroy());
+  stream.pipe(res);
+  // No-persistence: once the whole file has been delivered, drop it. 'finish'
+  // only fires when the response was fully written; an aborted connection
+  // leaves the file in place for a retry (or the periodic sweep).
+  if (onFullDelivered && full) {
+    res.on('finish', () => {
+      try {
+        onFullDelivered();
+      } catch (_) {}
+    });
+  }
+}
+
+// ---- WebSocket protocol (lib/wsServer)
+const ws = wsServer.create({ browserWorker, mux, store });
+// wire browser worker emit hooks (resolve the current socket at emit time)
+browserWorker._emitHook = (uid, event, data) => {
+  const sock = ws.browserSockets.get(uid);
+  if (sock && sock.readyState === 1) {
+    try { sock.send(JSON.stringify({ t: 7, d: { topic: 'browser:' + uid, event, data: data === undefined ? '' : data } })); } catch (_) {}
+  }
+};
+browserWorker._binaryHook = (uid, buf) => {
+  const sock = ws.browserSockets.get(uid);
+  if (sock && sock.readyState === 1) {
+    try { sock.send(buf, { binary: true }); } catch (_) {}
+  }
+};
+browserWorker.setOrigin(ORIGIN);
+
+// ---- HTTP server -----------------------------------------------------------------
+
+const server = http.createServer(async (req, res) => {
+  let u;
+  try {
+    u = new URL(req.url, 'http://localhost');
+  } catch (_) {
+    return sendJson(res, 400, { status: 'error', message: 'Bad request' });
+  }
+  const pathname = u.pathname;
+  const method = req.method.toUpperCase();
+  let m;
+  res.setHeader('x-content-type-options', 'nosniff');
+  res.setHeader('referrer-policy', 'strict-origin-when-cross-origin');
+  res.setHeader('x-frame-options', 'SAMEORIGIN');
+  const ip = req.socket.remoteAddress || 'unknown';
+  if (pathname.startsWith('/api/') && pathname !== '/api/health' &&
+      !rateAllowed(ip, pathname.startsWith('/api/mux-proxy') ? config.muxRatePerMin : config.httpRatePerMin)) {
+    return sendJson(res, 429, { status: 'error', message: 'Too many requests — slow down' });
+  }
+
+  try {
+    // --- assign-worker ---
+    if (pathname === '/api/assign-worker' && (method === 'GET' || method === 'HEAD')) {
+      return sendText(res, 200, ORIGIN);
+    }
+
+    // --- video lookup ---
+    if ((m = pathname.match(/^\/api\/video\/([^/]+)\/([^/]+)$/)) && method === 'GET') {
+      if (!tokenOk(req, m[1])) return sendJson(res, 403, { status: 'error', message: 'Invalid session token' });
+      const video = store.get(m[1], m[2]);
+      if (!video) return sendJson(res, 404, { status: 'error', message: 'Video not found' });
+      return sendJson(res, 200, { status: 'ok', data: { video } });
+    }
+
+    // --- stats ---
+    if ((m = pathname.match(/^\/api\/stat\/([^/]+)\/([^/]+)$/)) && method === 'POST') {
+      const body = await readBody(req, 65536);
+      let parsed = null;
+      try {
+        parsed = JSON.parse(body.toString('utf8'));
+      } catch (_) {}
+      // Never log user-supplied URLs/websites (no-persistence). Count only.
+      logger.info('stat', { action: m[2] });
+      return sendJson(res, 200, { status: 'ok' });
+    }
+
+    // --- storage ---
+    if (pathname === '/api/storage' && method === 'GET') {
+      const used = storageUsed();
+      const pct = Math.round((used / STORAGE_LIMIT_BYTES) * 10000) / 100;
+      return sendJson(res, 200, {
+        status: 'ok',
+        data: {
+          used_bytes: used,
+          limit_bytes: STORAGE_LIMIT_BYTES,
+          used_percent: pct,
+          available_bytes: STORAGE_LIMIT_BYTES - used,
+        },
+      });
+    }
+
+    // --- folders / me / error-report ---
+    if (pathname === '/api/folders' && method === 'GET') {
+      return sendJson(res, 200, { status: 'ok', data: [] });
+    }
+    if (pathname === '/api/me' && method === 'GET') {
+      return sendJson(res, 200, {
+        status: 'ok',
+        data: {
+          user: {
+            uid: 'local',
+            email: 'local@localhost',
+            name: 'Local User',
+            plan: 'local',
+            created_at: '2026-01-01T00:00:00Z',
+          },
+        },
+      });
+    }
+    if (pathname === '/api/error-report' && method === 'POST') {
+      await readBody(req, 65536);
+      return sendJson(res, 200, { status: 'ok' });
+    }
+
+    // --- media passthrough (preview iframe) ---
+    if ((m = pathname.match(/^\/api\/video-stream\/([^/]+)\/([^/]+)$/)) && (method === 'GET' || method === 'HEAD')) {
+      return handleVideoStream(req, res, m[1], m[2]);
+    }
+
+    // --- start mux/download job ---
+    if ((m = pathname.match(/^\/api\/mux-proxy\/([^/]+)\/([^/]+)$/)) && (method === 'GET' || method === 'POST')) {
+      const uid = m[1];
+      const id = m[2];
+      const video = store.get(uid, id);
+      if (!video) return sendJson(res, 404, { status: 'error', message: 'Video not found' });
+      if (!tokenOk(req, uid)) return sendJson(res, 403, { status: 'error', message: 'Invalid session token' });
+      const sourceUrl = u.searchParams.get('source_url') || video.url;
+      if (!sourceUrl) return sendJson(res, 400, { status: 'error', message: 'No source URL' });
+      if (!urlSafety.isPublicUrl(sourceUrl)) {
+        return sendJson(res, 400, { status: 'error', message: 'Blocked source URL' });
+      }
+      const job = mux.start(uid, id, sourceUrl, video, (event, data) =>
+        ws.emitToDownloadTopic(uid, event, data)
+      );
+      return sendJson(res, 200, { ok: true, status: job.state, pct: job.pct || 0 });
+    }
+
+    // --- serve muxed file ---
+    if ((m = pathname.match(/^\/api\/mux-stream\/([^/]+)\/([^/]+)$/)) && (method === 'GET' || method === 'HEAD')) {
+      const uid = m[1];
+      const id = m[2];
+      const file = mux.getOutFile(uid, id);
+      if (!file) return sendJson(res, 404, { status: 'error', message: 'Download not ready' });
+      const video = store.get(uid, id);
+      let filename = 'video.mp4';
+      if (video) {
+        // Titles/fallbacks that are server-side script names ("remote_control.php")
+        // make for confusing downloads — keep in sync with detect.js SCRIPT_EXT_RE
+        // and the subtitle guard in backend/index.html.
+        const scriptish = /\.(php\d?|phtml|asp|aspx|asmx|ashx|jsp|jspx|cgi|pl|py|sh|cfm|do|action|shtml|html?|xml)$/i;
+        let base = sanitizeFilename(video.title);
+        if (base === 'video' || scriptish.test(base)) {
+          const urlBase = sanitizeFilename(
+            String(video.display_url || '').split('?')[0].split('/').pop() || ''
+          );
+          base =
+            urlBase !== 'video' && !scriptish.test(urlBase)
+              ? urlBase
+              : sanitizeFilename(video.domain ? video.domain + ' video' : '');
+        }
+        filename = base + '.mp4';
+      }
+      // No-persistence: delete the muxed file right after it has been fully
+      // delivered to the client.
+      return streamFileWithRange(req, res, file, filename, 'video/mp4', () =>
+        mux.markDelivered(uid, id)
+      );
+    }
+
+    // --- health ---
+    if (pathname === '/api/health') {
+      return sendJson(res, 200, {
+        ok: true,
+        uptime_sec: Math.round((Date.now() - STARTED_AT) / 1000),
+        sessions: browserWorker.sessionCount(),
+        browser: browserWorker.browserState(),
+        active_mux_jobs: mux.activeJobCount(),
+        storage: { used_bytes: storageUsed(), limit_bytes: STORAGE_LIMIT_BYTES },
+      });
+    }
+
+    // --- session token (optional auth for future clients) ---
+    if (pathname === '/api/session-token' && method === 'GET') {
+      const uid = u.searchParams.get('uid') || '';
+      const token = auth.issueToken(uid);
+      if (!token) return sendJson(res, 400, { status: 'error', message: 'Invalid uid' });
+      return sendJson(res, 200, { status: 'ok', data: { uid, token, expires_in: 1800 } });
+    }
+
+    // --- download pages ---
+    if (pathname === '/download-hls' || pathname === '/download-mp4') {
+      if (method !== 'GET' && method !== 'HEAD') return sendJson(res, 405, { status: 'error' });
+      fs.readFile(DOWNLOAD_PAGE, 'utf8', (err, html) => {
+        if (err) return sendJson(res, 500, { status: 'error', message: 'Download page missing' });
+        return sendHtml(res, 200, html);
+      });
+      return;
+    }
+
+    // --- static frontend ---
+    if (method === 'GET' || method === 'HEAD') {
+      return serveStatic(req, res, pathname);
+    }
+
+    return sendJson(res, 404, { status: 'error', message: 'Not found' });
+  } catch (err) {
+    logger.error('http_error', { message: err && err.message ? String(err.message).slice(0, 200) : 'unknown' });
+    if (!res.headersSent) sendJson(res, 500, { status: 'error', message: 'Internal server error' });
+    else res.destroy();
+  }
+});
+
+server.on('upgrade', (req, socket, head) => {
+  ws.handleUpgrade(req, socket, head);
+});
+
+// No-persistence policy: the video registry lives only in memory and muxed
+// output is deleted as soon as it has been delivered. Wipe anything a previous
+// run left behind so no user videos survive a restart, and sweep away
+// undelivered files periodically.
+store.purge();
+mux.purge();
+mux.startSweep();
+
+server.listen(PORT, () => {
+  logger.info('listening', { origin: ORIGIN, static_root: ROOT, port: PORT });
+});
+
+// graceful shutdown
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => {
+    logger.info('shutting_down', {});
+    browserWorker
+      .shutdown()
+      .catch(() => {})
+      .then(() => {
+        server.close(() => process.exit(0));
+        setTimeout(() => process.exit(0), 1500).unref();
+      });
+  });
+}
+
+module.exports = { server, ORIGIN };

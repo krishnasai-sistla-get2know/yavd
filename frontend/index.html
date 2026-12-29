@@ -1,0 +1,1196 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
+    <meta name="color-scheme" content="light">
+    <meta name="theme-color" content="#0b0c0e">
+    <script>history.scrollRestoration = 'manual'; window.scrollTo(0, 0);</script>
+
+    <title>YAVD — Yet Another Video Downloader</title>
+    <meta name="description"
+        content="Paste any video page URL, browse it in a virtual browser, detect the video streams, and save them as MP4. Free, no signup, no browser extension.">
+
+    <link rel="icon" type="image/svg+xml" href="images/logo.svg">
+    <link rel="alternate icon" href="images/logo.ico">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/bootstrap-icons/1.13.1/font/bootstrap-icons.min.css" integrity="sha384-CK2SzKma4jA5H/MXDUU7i1TqZlCFaD4T01vtyDFvPlD97JQyS+IsSh1nI2EFbpyk" crossorigin="anonymous">
+    <link rel="stylesheet" href="css/app.css?v=2">
+</head>
+
+<body ng-cloak="" ng-app="app" ng-controller="RootController">
+
+    <nav class="navbar navbar-expand-lg vf-navbar fixed-top">
+        <div class="container">
+            <!-- Logo -->
+            <a class="navbar-brand vf-navbar-brand" href="/">
+                <img src="images/logo.svg" alt="YAVD" width="32" height="32" class="me-2">
+                <span class="vf-brand-name">YAVD</span>
+            </a>
+
+            <!-- Mobile toggler -->
+            <button class="navbar-toggler border-0 p-1 ms-2 order-3" type="button" data-bs-toggle="collapse"
+                data-bs-target="#navbarMain" aria-controls="navbarMain" aria-expanded="false"
+                aria-label="Toggle navigation">
+                <i class="bi bi-list fs-3"></i>
+            </button>
+
+            <!-- Nav links -->
+            <div class="collapse navbar-collapse order-4 order-lg-2" id="navbarMain">
+                <ul class="navbar-nav ms-auto align-items-lg-center gap-1 mt-3 mt-lg-0">
+                    <li class="nav-item">
+                        <a class="nav-link" href="/#features">How It Works</a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link" href="/#use-cases">Use Cases</a>
+                    </li>
+                    <li class="nav-item ms-lg-2 mt-2 mt-lg-0">
+                        <a class="btn btn-primary btn-sm px-3 py-2 fw-semibold" href="/#url-form">
+                            <i class="bi bi-play-circle me-1"></i> Fetch a Video
+                        </a>
+                    </li>
+                </ul>
+            </div>
+        </div>
+    </nav>
+
+    <div id="index-page" ng-controller="IndexController" ng-init="init()">
+
+        <!-- ===================== SERVER QUEUE MODAL ===================== -->
+        <div class="modal fade vfq " id="serverQueueModal" tabindex="-1" data-bs-backdrop="static"
+            data-bs-keyboard="false" aria-labelledby="serverQueueTitle" aria-hidden="true">
+            <div class="modal-dialog modal-dialog-centered">
+                <div class="modal-content vfq-card" ng-class="'vfq-state-' + serverQueue.state">
+
+                    <div class="vfq-visual" aria-hidden="true">
+                        <span class="vfq-halo"></span>
+                        <svg class="vfq-ring" viewBox="0 0 120 120">
+                            <circle class="vfq-ring-track" cx="60" cy="60" r="52"></circle>
+                            <circle class="vfq-ring-progress" cx="60" cy="60" r="52"
+                                ng-style="{'stroke-dashoffset': (326.73 * (serverQueue.state === 'ready' ? 0 : 1 - serverQueue.progress)) + 'px'}">
+                            </circle>
+                        </svg>
+                        <div class="vfq-center">
+                            <span class="vfq-count" ng-show="serverQueue.state === 'waiting'">{{ serverQueue.secondsLeft
+                                }}</span>
+                            <span class="vfq-spinner" ng-show="serverQueue.state === 'checking'"></span>
+                            <i class="bi bi-pause-fill vfq-pause" ng-show="serverQueue.state === 'paused'"></i>
+                            <i class="bi bi-check-lg vfq-check" ng-show="serverQueue.state === 'ready'"></i>
+                        </div>
+                        <div class="vfq-racks">
+                            <span></span><span></span><span></span>
+                        </div>
+                    </div>
+
+                    <div class="vfq-body" aria-live="polite">
+                        <div ng-show="serverQueue.state !== 'ready'">
+                            <div class="vfq-title" id="serverQueueTitle">All of our servers are busy</div>
+                            <p class="vfq-text">Lots of people are downloading right now. We've saved your place and
+                                will open your browser as soon as a server frees up. Usually that takes a minute or two.
+                            </p>
+                            <p class="vfq-status">
+                                <span ng-show="serverQueue.state === 'waiting'">Checking again in <strong>{{
+                                        serverQueue.secondsLeft }}s</strong></span>
+                                <span ng-show="serverQueue.state === 'checking'">Looking for a free server…</span>
+                                <span ng-show="serverQueue.state === 'paused'">Paused while you're on another tab</span>
+                            </p>
+                        </div>
+                        <div ng-show="serverQueue.state === 'ready'">
+                            <div class="vfq-title">You're in!</div>
+                            <p class="vfq-text">A server is free. Opening your browser…</p>
+                        </div>
+
+                        <div class="vfq-chips" ng-show="serverQueue.state !== 'ready'">
+                            <span class="vfq-chip"><i class="bi bi-hourglass-split"></i> Waiting <strong>{{
+                                    serverQueue.elapsedLabel }}</strong></span>
+                            <span class="vfq-chip"><i class="bi bi-arrow-repeat"></i> Checks <strong>{{
+                                    serverQueue.attempts }}</strong></span>
+                        </div>
+
+                        <div class="vfq-tip" ng-show="serverQueue.state !== 'ready'">
+                            <div class="vfq-tip-label"><i class="bi bi-lightbulb"></i> While you wait</div>
+                            <p class="vfq-tip-text" ng-show="serverQueue.tipIndex === 0">Once the browser opens, just
+                                play the video. It finds the stream automatically.</p>
+                            <p class="vfq-tip-text" ng-show="serverQueue.tipIndex === 1">HLS streams (.m3u8) are saved
+                                as one MP4 file that plays anywhere.</p>
+                            <p class="vfq-tip-text" ng-show="serverQueue.tipIndex === 2">Your link is kept here, so you
+                                don't need to paste it again.</p>
+                            <p class="vfq-tip-text" ng-show="serverQueue.tipIndex === 3">Long videos download fastest
+                                outside peak hours.</p>
+                            <div class="vfq-dots">
+                                <span ng-class="{'is-on': serverQueue.tipIndex === 0}"></span>
+                                <span ng-class="{'is-on': serverQueue.tipIndex === 1}"></span>
+                                <span ng-class="{'is-on': serverQueue.tipIndex === 2}"></span>
+                                <span ng-class="{'is-on': serverQueue.tipIndex === 3}"></span>
+                            </div>
+                        </div>
+
+                        <p class="vfq-note" ng-show="serverQueue.state !== 'ready'"><i class="bi bi-window"></i> Keep
+                            this tab open. We pause while you're away so a free server isn't wasted.</p>
+
+                        <button type="button" class="btn vfq-leave" ng-show="serverQueue.state !== 'ready'"
+                            ng-click="leaveServerQueue()">
+                            I'll come back later
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+        <!-- ===================== /SERVER QUEUE MODAL ===================== -->
+
+        <!-- ===================== HERO ===================== -->
+        <section class="vf-hero-section google-anno-skip">
+            <div class="container position-relative" style="z-index:1">
+
+                <!-- Heading -->
+                <div class="row justify-content-center text-center mb-5">
+                    <div class="col-lg-9">
+                        <span class="vf-hero-badge">
+                            <i class="bi bi-play-circle-fill text-primary"></i>
+                            Free · No registration · No browser extension
+                        </span>
+
+                        <h1 class="vf-hero-title">
+                            Save Video from<br>
+                            <span class="vf-gradient-text">Any Page, Any Link</span>
+                        </h1>
+
+                        <p class="vf-hero-subtitle">
+                            Paste a video page URL, play it inside our virtual browser, and download the detected
+                            stream as a single MP4 — straight to your device.
+                        </p>
+
+                        <div class="vf-format-badges justify-content-center">
+                            <span class="vf-format-badge">MP4</span>
+                            <span class="vf-format-badge">HLS / M3U8</span>
+                            <span class="vf-format-badge">DASH</span>
+                            <span class="vf-format-badge">WEBM</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- URL Input -->
+                <div class="row justify-content-center" id="url-form">
+                    <div class="col-lg-10 col-xl-8">
+                        <div class="vf-input-card">
+                            <div class="text-center mb-4">
+                                <i class="bi bi-globe2 text-primary" style="font-size:2.2rem"></i>
+                                <h5 class="fw-bold mt-2 mb-1 vf-card-title">Paste the video page link</h5>
+                                <p class="text-muted small mb-0">Enter the URL of the page that contains the video you
+                                    want to save.</p>
+                            </div>
+
+                            <form id="url-fetch-form" ng-submit="browseWebsite()">
+                                <div class="input-group vf-url-input-group">
+                                    <span class="input-group-text vf-input-icon">
+                                        <i class="bi bi-link-45deg"></i>
+                                    </span>
+                                    <input ng-model="url" type="text" id="website-url" name="url"
+                                        class="form-control vf-url-input" placeholder="https://example.com/video-page"
+                                        required="" autocomplete="off" spellcheck="false">
+                                    <button type="submit" class="btn vf-fetch-btn">
+                                        <i class="bi bi-search me-2"></i>
+                                        Fetch Videos
+                                    </button>
+                                </div>
+                            </form>
+                            <div class="alert alert-warning mt-3 mb-0" role="alert" ng-show="workerAssignmentError"
+                                ng-cloak="">
+                                {{ workerAssignmentError }}
+                            </div>
+
+                            <!-- Try Another URL -->
+                            <div id="try-again-button" class="d-none row justify-content-center mt-3">
+                                <div class="col-auto">
+                                    <button class="btn vf-fetch-btn" onclick="window.location.reload()">
+                                        <i class="bi bi-arrow-repeat me-2"></i>
+                                        Try with another URL
+                                    </button>
+                                </div>
+                            </div>
+
+                            <div class="vf-step-hints mt-3">
+                                <span><span class="vf-step-num">1</span> Paste any video page URL</span>
+                                <span><span class="vf-step-num">2</span> Browse &amp; play the video</span>
+                                <span><span class="vf-step-num">3</span> Download your stream</span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Generic hero illustration -->
+                <div class="row justify-content-center mt-4">
+                    <div class="col-lg-8">
+                        <img src="images/hero.svg" alt="Virtual browser detecting and downloading a video"
+                            class="vf-hero-illo" width="640" height="360" loading="lazy" decoding="async">
+                    </div>
+                </div>
+
+            </div>
+
+            <!-- Background decoration -->
+            <div class="vf-hero-bg-blob vf-blob-1"></div>
+            <div class="vf-hero-bg-blob vf-blob-2"></div>
+        </section>
+        <!-- ===================== /HERO ===================== -->
+
+        <!-- ===================== BROWSER PANEL ===================== -->
+        <section id="browser-panel" class="vf-browser-section py-3" ng-show="browserVisible">
+            <p class="text-center">
+                <b class="text-primary">{{ browserStatus }}</b> <br>
+                <b><a class="text-danger" href="/">Try with another URL</a></b>
+            </p>
+            <div class="vf-browser-window">
+
+                <!-- Status bar -->
+                <div class="vf-browser-statusbar">
+                    <span class="vf-browser-dot vf-dot-red"></span>
+                    <span class="vf-browser-dot vf-dot-yellow"></span>
+                    <span class="vf-browser-dot vf-dot-green"></span>
+                    <button class="vf-browser-nav-btn" ng-click="goBackVirtualBrowser()" title="Go back">
+                        <i class="bi bi-arrow-left"></i>
+                    </button>
+                    <span class="vf-browser-url-display">
+                        <i class="bi bi-globe2 me-1 opacity-50"></i>{{ currentBrowserUrl || url }}
+                    </span>
+                    <span class="vf-browser-status-text">{{ status }}</span>
+                    <button class="vf-disconnect-btn" ng-click="disconnectBrowser()" title="Disconnect session">
+                        <i class="bi bi-x-circle me-1"></i>Disconnect
+                    </button>
+                </div>
+
+                <div class="alert alert-info rounded-0 border-0 border-bottom mb-0 d-flex flex-wrap align-items-center gap-2"
+                    role="status" ng-if="blockedPopupCount > 0">
+                    <i class="bi bi-shield-check"></i>
+                    <span class="flex-grow-1">Advertising popup blocked — click Play again.</span>
+                    <span class="badge bg-primary">Blocked: {{ blockedPopupCount }}</span>
+                </div>
+
+                <div class="alert alert-warning rounded-0 border-0 border-bottom mb-0 d-flex flex-wrap align-items-center gap-2"
+                    role="alert" ng-if="pendingNavigation">
+                    <i class="bi bi-shield-exclamation"></i>
+                    <span class="flex-grow-1">
+                        This click wants to open <strong>{{ pendingNavigation.hostname }}</strong>. Follow this external
+                        website?
+                    </span>
+                    <button type="button" class="btn btn-sm btn-outline-secondary"
+                        ng-click="decideNavigation(false)">Stay here</button>
+                    <button type="button" class="btn btn-sm btn-warning"
+                        ng-click="decideNavigation(true)">Continue</button>
+                </div>
+
+                <!-- Canvas + Sidebar -->
+                <div class="vf-browser-body">
+                    <div class="vf-browser-canvas-wrap">
+                        <canvas id="browserCanvas" width="1280" height="720" tabindex="0"></canvas>
+                        <div class="vf-scroll-controls">
+                            <button class="vf-scroll-btn" ng-click="scrollVirtualBrowser(-300)" title="Scroll Up">
+                                <i class="bi bi-chevron-up"></i>
+                            </button>
+                            <button class="vf-scroll-btn" ng-click="scrollVirtualBrowser(300)" title="Scroll Down">
+                                <i class="bi bi-chevron-down"></i>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="vf-browser-sidebar google-anno-skip">
+                        <div class="vf-sidebar-header">
+                            <i class="bi bi-collection-play me-1"></i>
+                            Detected Videos <span class="vf-sidebar-count">{{ videoUrls.length }}</span>
+                        </div>
+
+                        <!-- Filter / Sort bar -->
+                        <div class="vf-sidebar-filter" ng-show="videoUrls.length > 0">
+                            <div class="vf-filter-row">
+                                <span class="vf-filter-label">Type</span>
+                                <span class="vf-filter-pill" ng-class="{active: videoFilter === ''}"
+                                    ng-click="videoFilter = ''">All</span>
+                                <span class="vf-filter-pill" ng-class="{active: videoFilter === 'hls'}"
+                                    ng-click="videoFilter = 'hls'">HLS</span>
+                                <span class="vf-filter-pill" ng-class="{active: videoFilter === 'stream'}"
+                                    ng-click="videoFilter = 'stream'">Stream</span>
+                            </div>
+                            <div class="vf-filter-row">
+                                <span class="vf-filter-label">Sort</span>
+                                <span class="vf-filter-pill" ng-class="{active: videoSortField === 'priority'}"
+                                    ng-click="videoSortField = 'priority'; videoSortReverse = true">Best</span>
+                                <span class="vf-filter-pill" ng-class="{active: videoSortField === null}"
+                                    ng-click="videoSortField = null">Default</span>
+                                <span class="vf-filter-pill" ng-class="{active: videoSortField === 'estimate_size'}"
+                                    ng-click="videoSortField = 'estimate_size'">Size</span>
+                                <span class="vf-filter-pill" ng-class="{active: videoSortField === 'duration'}"
+                                    ng-click="videoSortField = 'duration'">Duration</span>
+                                <button class="vf-sort-dir" ng-show="videoSortField !== null"
+                                    ng-click="videoSortReverse = !videoSortReverse" title="Toggle order">
+                                    <i class="bi" ng-class="videoSortReverse ? 'bi-sort-down' : 'bi-sort-up'"></i>
+                                </button>
+                            </div>
+                        </div>
+
+                        <div class="vf-sidebar-list">
+                            <div class="vf-sidebar-empty" ng-show="videoUrls.length === 0">
+                                <i class="bi bi-reception-4 fs-2 d-block mb-2 opacity-25"></i>
+                                No videos detected yet.
+                            </div>
+                            <div class="vf-url-item"
+                                ng-repeat="video in videoUrls | filter:videoFilterFn | orderBy:videoSortField:videoSortReverse">
+                                <div class="vf-url-meta">
+                                    <span class="vf-url-badge vf-badge-{{ video.ext }}">{{ video.ext }}</span>
+                                    <span class="vf-url-badge vf-badge-ad" ng-show="isAdVideo(video)"
+                                        title="This looks like an advertisement">Ad</span>
+                                    <span class="vf-url-badge vf-badge-small" ng-show="isSmallVideo(video)">Small</span>
+                                    <span class="vf-url-badge vf-badge-small"
+                                        ng-show="isUndefinedVideo(video)">Undefined</span>
+                                    <span class="vf-url-badge vf-badge-quality" ng-show="video.quality">{{ video.quality
+                                        }}</span>
+                                    <span class="vf-url-badge vf-badge-size" ng-show="video.estimate_size">{{
+                                        video.estimate_size | fileSize }}</span>
+                                    <span class="vf-url-badge vf-badge-duration" ng-show="video.duration">
+                                        <i class="bi bi-clock"></i> {{ video.duration | videoDuration }}
+                                    </span>
+                                </div>
+                                <div class="vf-url-body">
+                                    <div class="vf-url-thumb-wrap" title="Select video to download"
+                                        ng-click="downloadVideo(video)">
+                                        <img class="vf-url-thumb" loading="lazy" decoding="async"
+                                            ng-src="{{ video.thumbnail || '/images/blank.jpeg' }}" alt="">
+                                        <div class="vf-thumb-play"><i class="bi bi-cloud-arrow-down-fill"></i></div>
+                                    </div>
+                                    <a ng-click="downloadVideo(video)" title="{{ video.url }}"
+                                        class="vf-url-link pointer">
+                                        {{ video.url | limitTo: 70 }}
+                                    </a>
+                                </div>
+                            </div>
+                            <button type="button" class="vf-small-videos-toggle" ng-show="hiddenSmallVideoCount() > 0"
+                                ng-click="showSmallVideos = true">
+                                {{ hiddenSmallVideoCount() }} small video{{ hiddenSmallVideoCount() === 1 ? '' : 's' }}
+                                {{ hiddenSmallVideoCount() === 1 ? 'is' : 'are' }} hidden. Click to show
+                            </button>
+                            <button type="button" class="vf-small-videos-hide"
+                                ng-show="showSmallVideos &amp;&amp; smallVideoCount() > 0"
+                                ng-click="showSmallVideos = false">
+                                Hide small videos
+                            </button>
+                            <button type="button" class="vf-small-videos-toggle"
+                                ng-show="hiddenUndefinedVideoCount() > 0" ng-click="showUndefinedVideos = true">
+                                {{ hiddenUndefinedVideoCount() }} Undefined video{{ hiddenUndefinedVideoCount() === 1 ?
+                                '' : 's' }}
+                                {{ hiddenUndefinedVideoCount() === 1 ? 'is' : 'are' }} hidden. Click to show
+                            </button>
+                            <button type="button" class="vf-small-videos-hide"
+                                ng-show="showUndefinedVideos &amp;&amp; undefinedVideoCount() > 0"
+                                ng-click="showUndefinedVideos = false">
+                                Hide undefined videos
+                            </button>
+                            <button type="button" class="vf-small-videos-toggle" ng-show="hiddenAdVideoCount() > 0"
+                                ng-click="showAdVideos = true">
+                                {{ hiddenAdVideoCount() }} ad{{ hiddenAdVideoCount() === 1 ? '' : 's' }}
+                                {{ hiddenAdVideoCount() === 1 ? 'is' : 'are' }} hidden. Click to show
+                            </button>
+                            <button type="button" class="vf-small-videos-hide"
+                                ng-show="showAdVideos &amp;&amp; adVideoCount() > 0"
+                                ng-click="showAdVideos = false">
+                                Hide ads
+                            </button>
+                        </div>
+
+                        <!-- Video Preview Modal -->
+                        <div class="modal fade" id="videoPreviewModal" tabindex="-1"
+                            aria-labelledby="videoPreviewModalLabel" aria-hidden="true">
+                            <div class="modal-dialog modal-xl modal-dialog-centered">
+                                <div class="modal-content bg-dark text-white">
+                                    <div class="modal-header border-secondary">
+                                        <div class="text-start">
+                                            <button type="button" class="btn btn-primary btn-sm me-2 ms-auto"
+                                                ng-show="previewVideo" ng-click="downloadVideo(previewVideo)">
+                                                <i class="bi bi-cloud-arrow-down-fill me-1"></i> Download
+                                            </button>
+                                        </div>
+                                        <div>
+                                            {{previewVideo.title}} <span ng-show="previewVideo.estimate_size">(Estimated
+                                                size: {{ previewVideo.estimate_size | fileSize }})</span>
+                                        </div>
+                                        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"
+                                            aria-label="Close"></button>
+                                    </div>
+                                    <div class="modal-body p-0" style="min-height:200px">
+                                        <!-- Loading -->
+                                        <div ng-show="previewLoading"
+                                            class="d-flex align-items-center justify-content-center"
+                                            style="height:300px">
+                                            <div class="spinner-border text-primary" role="status"></div>
+                                        </div>
+                                        <!-- Error -->
+                                        <div ng-show="!previewLoading &amp;&amp; previewError"
+                                            class="d-flex align-items-center justify-content-center"
+                                            style="height:300px">
+                                            <p class="text-danger"><i class="bi bi-exclamation-triangle me-2"></i>{{
+                                                previewError }}</p>
+                                        </div>
+                                        <!-- Player -->
+                                        <div ng-show="!previewLoading &amp;&amp; previewVideo">
+                                            <iframe id="previewIframeEl"
+                                                style="width:100%;height:75vh;border:none;background:#000;"
+                                                allowfullscreen="" allow="autoplay; fullscreen"></iframe>
+                                            <div class="px-3 pb-3">
+                                                <div class="alert alert-primary alert-sm mb-0 py-2 small">
+                                                    <i class="bi bi-info-circle me-1"></i>
+                                                    Some videos cannot be previewed due to browser restrictions, but can
+                                                    still be downloaded.
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                    </div>
+                </div>
+
+            </div>
+        </section>
+        <!-- ===================== /BROWSER PANEL ===================== -->
+
+        <!-- ===================== HOW IT WORKS ===================== -->
+        <section class="vf-steps-section" id="features">
+            <div class="container">
+                <div class="row justify-content-center text-center mb-5">
+                    <div class="col-lg-6">
+                        <h2 class="vf-section-title">How to download a video from a link</h2>
+                        <p class="vf-section-subtitle">Save any online video in three simple steps</p>
+                    </div>
+                </div>
+
+                <div class="row g-4 justify-content-center">
+                    <div class="col-md-4">
+                        <div class="vf-feature-card">
+                            <div class="vf-feature-icon">
+                                <i class="bi bi-link-45deg"></i>
+                            </div>
+                            <h5 class="vf-feature-title">1 · Copy &amp; paste the link</h5>
+                            <p class="vf-feature-desc">Copy the address of any page that holds a video — news, social,
+                                courses, or anything else — and paste it into the box above.</p>
+                        </div>
+                    </div>
+                    <div class="col-md-4">
+                        <div class="vf-feature-card">
+                            <div class="vf-feature-icon">
+                                <i class="bi bi-display"></i>
+                            </div>
+                            <h5 class="vf-feature-title">2 · Browse &amp; play</h5>
+                            <p class="vf-feature-desc">A virtual browser opens the page for you. Navigate and press
+                                play — every stream is detected automatically in the background.</p>
+                        </div>
+                    </div>
+                    <div class="col-md-4">
+                        <div class="vf-feature-card">
+                            <div class="vf-feature-icon">
+                                <i class="bi bi-cloud-arrow-down-fill"></i>
+                            </div>
+                            <h5 class="vf-feature-title">3 · Pick &amp; save</h5>
+                            <p class="vf-feature-desc">Choose from the detected streams — MP4, HLS/M3U8, DASH and more —
+                                then save the one you want as a single file.</p>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+        <!-- ===================== /HOW IT WORKS ===================== -->
+
+        <!-- ===================== FORMATS ===================== -->
+        <section class="vf-blog-section" id="formats">
+            <div class="container">
+                <div class="row justify-content-center text-center mb-5">
+                    <div class="col-lg-8">
+                        <h2 class="vf-section-title">Embedded, streaming &amp; MP4 video — from any website</h2>
+                        <p class="vf-section-subtitle mb-0">One free tool that handles every kind of web video</p>
+                    </div>
+                </div>
+
+                <div class="row g-4">
+                    <div class="col-md-6 col-lg-3">
+                        <div class="vf-feature-card">
+                            <div class="vf-feature-icon">
+                                <i class="bi bi-file-earmark-play"></i>
+                            </div>
+                            <h3 class="vf-feature-title">Direct MP4 links</h3>
+                            <p class="vf-feature-desc">When a page serves a plain MP4 file, it's listed for you so you
+                                can save the video in a single click.</p>
+                        </div>
+                    </div>
+                    <div class="col-md-6 col-lg-3">
+                        <div class="vf-feature-card">
+                            <div class="vf-feature-icon">
+                                <i class="bi bi-window-stack"></i>
+                            </div>
+                            <h3 class="vf-feature-title">Embedded players</h3>
+                            <p class="vf-feature-desc">Videos inside iframes and third-party players are tricky to grab.
+                                Because the whole page loads, embedded streams are detected like any other.</p>
+                        </div>
+                    </div>
+                    <div class="col-md-6 col-lg-3">
+                        <div class="vf-feature-card">
+                            <div class="vf-feature-icon">
+                                <i class="bi bi-broadcast"></i>
+                            </div>
+                            <h3 class="vf-feature-title">Streaming (HLS / M3U8 / DASH)</h3>
+                            <p class="vf-feature-desc">Many sites deliver video in small segments. We find the HLS or
+                                DASH playlist and can stitch an HLS stream into one playable MP4.</p>
+                        </div>
+                    </div>
+                    <div class="col-md-6 col-lg-3">
+                        <div class="vf-feature-card">
+                            <div class="vf-feature-icon">
+                                <i class="bi bi-phone"></i>
+                            </div>
+                            <h3 class="vf-feature-title">No app or extension</h3>
+                            <p class="vf-feature-desc">Runs online in any modern browser on desktop, tablet and mobile.
+                                No software, no sign-up — just paste a link and save.</p>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+        <!-- ===================== /FORMATS ===================== -->
+
+        <!-- ===================== WHY / FEATURES ===================== -->
+        <section class="vf-features-section" id="why-video_downloader">
+            <div class="container">
+                <div class="text-center mb-5">
+                    <h2 class="vf-section-title">Why YAVD?</h2>
+                    <p class="vf-section-subtitle">Not a blind link-grabber — YAVD shows the page first, then lets you pick the stream</p>
+                </div>
+
+                <div class="row justify-content-center mb-5">
+                    <div class="col-lg-9 text-center">
+                        <p class="text-muted">
+                            Most downloaders guess at a URL and hand back whatever they find. YAVD does the opposite.
+                            Paste a link, watch the page render live, press play, and the streams appear with their
+                            type, size, duration and quality — so you choose deliberately instead of downloading blind.
+                        </p>
+                    </div>
+                </div>
+
+                <div class="row g-4">
+                    <div class="col-sm-6 col-lg-4">
+                        <div class="vf-feat-card">
+                            <div class="vf-feat-icon">
+                                <i class="bi bi-window-stack"></i>
+                            </div>
+                            <h5>Live, not blind</h5>
+                            <p>You see the rendered page before anything is downloaded. Click, scroll and play in the
+                                live window, so you know exactly what you are saving.</p>
+                        </div>
+                    </div>
+                    <div class="col-sm-6 col-lg-4">
+                        <div class="vf-feat-card">
+                            <div class="vf-feat-icon">
+                                <i class="bi bi-collection-play-fill"></i>
+                            </div>
+                            <h5>Choose by evidence</h5>
+                            <p>Each detected stream is listed with its format, estimated size, duration and quality.
+                                Pick the variant that fits — not a mystery file.</p>
+                        </div>
+                    </div>
+                    <div class="col-sm-6 col-lg-4">
+                        <div class="vf-feat-card">
+                            <div class="vf-feat-icon">
+                                <i class="bi bi-display"></i>
+                            </div>
+                            <h5>Built for stubborn pages</h5>
+                            <p>JavaScript-heavy players, embedded frames and adaptive HLS or DASH feeds are handled
+                                by a real browser that runs the page the way a visitor would.</p>
+                        </div>
+                    </div>
+                    <div class="col-sm-6 col-lg-4">
+                        <div class="vf-feat-card">
+                            <div class="vf-feat-icon">
+                                <i class="bi bi-cloud-arrow-down-fill"></i>
+                            </div>
+                            <h5>No local toolchain</h5>
+                            <p>No command-line tools, extensions or admin rights needed on your machine. The browser
+                                and the muxing run on the backend; you just paste a link.</p>
+                        </div>
+                    </div>
+                    <div class="col-sm-6 col-lg-4">
+                        <div class="vf-feat-card">
+                            <div class="vf-feat-icon">
+                                <i class="bi bi-shield-lock-fill"></i>
+                            </div>
+                            <h5>Temporary by design</h5>
+                            <p>Detected videos live only in memory. Muxed files are deleted once delivered and wiped
+                                on restart — there is no library of your downloads left behind.</p>
+                        </div>
+                    </div>
+                    <div class="col-sm-6 col-lg-4">
+                        <div class="vf-feat-card">
+                            <div class="vf-feat-icon">
+                                <i class="bi bi-globe2"></i>
+                            </div>
+                            <h5>Any site, any screen</h5>
+                            <p>News, learning platforms, sports, social feeds and conferences — if the video plays in
+                                a browser, YAVD can surface its stream on desktop, tablet or phone.</p>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="row justify-content-center mt-5">
+                    <div class="col-lg-8">
+                        <p class="text-center text-muted mb-0">
+                            The point is control: see it, pick it, save it — in that order.
+                        </p>
+                    </div>
+                </div>
+            </div>
+        </section>
+        <!-- ===================== /WHY ===================== -->
+
+        <!-- ===================== USE CASES ===================== -->
+        <section class="vf-usecases-section" id="use-cases">
+            <div class="container">
+                <div class="text-center mb-5">
+                    <h2 class="vf-section-title">Who uses YAVD?</h2>
+                    <p class="vf-section-subtitle">Same tool, different jobs — four moments people reach for it</p>
+                </div>
+
+                <div class="row justify-content-center mb-5">
+                    <div class="col-lg-9 text-center">
+                        <p class="text-muted">
+                            YAVD is not tied to one kind of site. The pattern is the same in every case: open the
+                            page, let the stream appear, and keep the file for later.
+                        </p>
+                    </div>
+                </div>
+
+                <div class="row g-4">
+                    <div class="col-md-6 col-lg-3">
+                        <div class="vf-usecase-card">
+                            <div class="vf-usecase-icon">
+                                <i class="bi bi-mortarboard-fill"></i>
+                            </div>
+                            <h5>When a lecture is only live once</h5>
+                            <p>Capture a lecture before the link rotates, then revise offline with a copy you control
+                                instead of a stream that may vanish.</p>
+                            <div class="vf-usecase-tags">
+                                <span>Lecture capture</span>
+                                <span>Offline revision</span>
+                                <span>Course notes</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="col-md-6 col-lg-3">
+                        <div class="vf-usecase-card">
+                            <div class="vf-usecase-icon">
+                                <i class="bi bi-search-heart-fill"></i>
+                            </div>
+                            <h5>When a screenshot is not enough</h5>
+                            <p>Preserve the moving evidence itself — a news clip, a live moment or a public statement —
+                                before it is edited, moved or taken down.</p>
+                            <div class="vf-usecase-tags">
+                                <span>Evidence</span>
+                                <span>News archive</span>
+                                <span>Source check</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="col-md-6 col-lg-3">
+                        <div class="vf-usecase-card">
+                            <div class="vf-usecase-icon">
+                                <i class="bi bi-camera-video-fill"></i>
+                            </div>
+                            <h5>When a reference needs editing</h5>
+                            <p>Get a reference cut onto disk before you start editing, instead of re-streaming it
+                                from a page that may change between sessions.</p>
+                            <div class="vf-usecase-tags">
+                                <span>B-roll</span>
+                                <span>Reference cut</span>
+                                <span>Edit-ready</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="col-md-6 col-lg-3">
+                        <div class="vf-usecase-card">
+                            <div class="vf-usecase-icon">
+                                <i class="bi bi-briefcase-fill"></i>
+                            </div>
+                            <h5>When training cannot wait for Wi-Fi</h5>
+                            <p>Download a webinar or product demo once, then reuse it in a room with no connection —
+                                the same file for every attendee.</p>
+                            <div class="vf-usecase-tags">
+                                <span>Offline training</span>
+                                <span>Demo</span>
+                                <span>Team reuse</span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Call-to-action row -->
+                <div class="text-center mt-5">
+                    <p class="text-muted mb-3">Start with a page you already have — no account to create first.</p>
+                    <a href="#url-form" class="btn btn-primary px-4 py-2 fw-semibold">
+                        <i class="bi bi-play-circle-fill me-2"></i>Open a page — no sign-up
+                    </a>
+                </div>
+            </div>
+        </section>
+        <!-- ===================== /USE CASES ===================== -->
+
+        <!-- ===================== STATS ===================== -->
+        <section class="vf-stats-strip">
+            <div class="container">
+                <div class="row g-3 justify-content-center text-center">
+                    <div class="col-6 col-md-3">
+                        <div class="vf-stat-item">
+                            <div class="vf-stat-number">Any site</div>
+                            <div class="vf-stat-label">URL supported</div>
+                        </div>
+                    </div>
+                    <div class="col-6 col-md-3">
+                        <div class="vf-stat-item">
+                            <div class="vf-stat-number">100%</div>
+                            <div class="vf-stat-label">Free forever</div>
+                        </div>
+                    </div>
+                    <div class="col-6 col-md-3">
+                        <div class="vf-stat-item">
+                            <div class="vf-stat-number">HLS &amp; MP4</div>
+                            <div class="vf-stat-label">Formats detected</div>
+                        </div>
+                    </div>
+                    <div class="col-6 col-md-3">
+                        <div class="vf-stat-item">
+                            <div class="vf-stat-number">Zero</div>
+                            <div class="vf-stat-label">Files stored on our servers</div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+        <!-- ===================== /STATS ===================== -->
+
+        <!-- ===================== ABOUT ===================== -->
+        <section class="vf-about-section" id="about">
+            <div class="container">
+                <div class="row g-4 g-lg-5 align-items-start">
+
+                    <!-- Left: narrative -->
+                    <div class="col-lg-7">
+                        <h2 class="vf-section-title mb-3">About YAVD</h2>
+                        <p class="text-muted mb-4" style="font-size:1.05rem;line-height:1.75">
+                            YAVD is a local-first browser tool: it opens a real Chromium browser on the backend,
+                            streams the page back to you live, watches for video streams, and hands you a single
+                            file when you choose one — <b>no account, no install</b>.
+                        </p>
+
+                        <h4 class="vf-about-subheading">The four moves</h4>
+                        <p class="text-muted">
+                            <strong>01 — Paste.</strong> Drop in the link of the page that plays the video.
+                            <strong>02 — Watch.</strong> The live window streams the page to you; click, scroll
+                            and press play just as you would in your own browser.
+                            <strong>03 — Choose.</strong> As the player requests its stream — MP4, HLS, DASH or
+                            WebM — it appears in the sidebar with size and duration, ready to pick.
+                            <strong>04 — Save.</strong> HLS streams are muxed into one MP4 on the backend and
+                            delivered straight to your device.
+                        </p>
+
+                        <h4 class="vf-about-subheading">What it is — and what it isn't</h4>
+                        <p class="text-muted">
+                            It is a live browser plus a stream detector, not a search engine, archive or proxy.
+                            YAVD does not index sites, store a library of videos, or guess URLs from a page's
+                            markup alone — it waits until the player actually requests the stream, so what it
+                            lists is what the site really serves.
+                        </p>
+
+                        <h4 class="vf-about-subheading">Privacy, in plain terms</h4>
+                        <p class="text-muted">
+                            The backend keeps detected videos only in memory. Muxed files are temporary: they
+                            are deleted once fully delivered, expire if undelivered, and the downloads folder
+                            is wiped at startup. Sessions are isolated per user and cleaned up after use.
+                        </p>
+                    </div>
+
+                    <!-- Right: at a glance + guidance + formats -->
+                    <div class="col-lg-5">
+                        <div class="vf-fact-card mb-4">
+                            <h5 class="mb-3"><i class="bi bi-check2-circle me-2"></i>At a glance</h5>
+                            <ul class="vf-fact-list">
+                                <li><i class="bi bi-dot"></i> Backend runs a real Chromium browser</li>
+                                <li><i class="bi bi-dot"></i> Page is streamed live over a WebSocket</li>
+                                <li><i class="bi bi-dot"></i> Detects MP4, HLS, DASH and WebM</li>
+                                <li><i class="bi bi-dot"></i> HLS is muxed to a single MP4</li>
+                                <li><i class="bi bi-dot"></i> No account or extension needed</li>
+                                <li><i class="bi bi-dot"></i> No persistent download library</li>
+                                <li><i class="bi bi-dot"></i> Desktop, tablet and mobile</li>
+                                <li><i class="bi bi-dot"></i> Free, with no download limits</li>
+                            </ul>
+                        </div>
+
+                        <div class="vf-tip-card">
+                            <div class="d-flex align-items-start gap-3">
+                                <div class="vf-tip-icon">
+                                    <i class="bi bi-lightbulb-fill"></i>
+                                </div>
+                                <div>
+                                    <h6 class="fw-bold mb-2">Press play before you pick</h6>
+                                    <p class="text-muted small mb-0">
+                                        A stream only appears once the player requests it. Start playback in the
+                                        live window first — the sidebar fills in as soon as buffering begins.
+                                    </p>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="vf-tip-card mt-3">
+                            <div class="d-flex align-items-start gap-3">
+                                <div class="vf-tip-icon">
+                                    <i class="bi bi-shield-fill-check"></i>
+                                </div>
+                                <div>
+                                    <h6 class="fw-bold mb-2">Check permission first</h6>
+                                    <p class="text-muted small mb-0">
+                                        Only save content you own or are allowed to store. Check the site's
+                                        terms and the rights holder before downloading — the tool does not
+                                        decide that for you.
+                                    </p>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="vf-supported-formats mt-4">
+                            <span class="vf-formats-label">Detected formats:</span>
+                            <span class="vf-format-tag"><i class="bi bi-film me-1"></i>MP4</span>
+                            <span class="vf-format-tag"><i class="bi bi-broadcast me-1"></i>HLS/M3U8</span>
+                            <span class="vf-format-tag"><i class="bi bi-layers me-1"></i>DASH/MPD</span>
+                            <span class="vf-format-tag"><i class="bi bi-file-play me-1"></i>WebM</span>
+                            <span class="vf-format-tag"><i class="bi bi-file-play me-1"></i>TS segments</span>
+                            <span class="vf-format-tag"><i class="bi bi-phone me-1"></i>Mobile ready</span>
+                        </div>
+                    </div>
+
+                </div>
+            </div>
+        </section>
+        <!-- ===================== /ABOUT ===================== -->
+
+        <!-- ===================== FAQs ===================== -->
+        <section class="vf-faq-section" id="faqs">
+            <div class="container">
+                <div class="text-center mb-5">
+                    <h2 class="vf-section-title">Frequently asked questions</h2>
+                    <p class="vf-section-subtitle">Everything you need to know</p>
+                </div>
+                <div class="row justify-content-center">
+                    <div class="col-lg-8">
+                        <div class="accordion vf-faq-accordion" id="faqAccordion">
+
+                            <div class="accordion-item">
+                                <h2 class="accordion-header">
+                                    <button class="accordion-button" type="button" data-bs-toggle="collapse"
+                                        data-bs-target="#faq1" aria-expanded="true">
+                                        Is it free to use?
+                                    </button>
+                                </h2>
+                                <div id="faq1" class="accordion-collapse collapse show" data-bs-parent="#faqAccordion">
+                                    <div class="accordion-body">Yes, completely free. There are no hidden fees,
+                                        subscriptions or registration requirements. You can fetch and download as many
+                                        videos as you need, with no daily limits.</div>
+                                </div>
+                            </div>
+
+                            <div class="accordion-item">
+                                <h2 class="accordion-header">
+                                    <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse"
+                                        data-bs-target="#faq11" aria-expanded="false">
+                                        How do I download a video from a link?
+                                    </button>
+                                </h2>
+                                <div id="faq11" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
+                                    <div class="accordion-body">Copy the link of the page that has the video and paste
+                                        it into the box at the top of this page. It opens the page in a virtual browser;
+                                        press play, and the detected streams appear in the sidebar. Pick the one you want
+                                        and click Download to save it.</div>
+                                </div>
+                            </div>
+
+                            <div class="accordion-item">
+                                <h2 class="accordion-header">
+                                    <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse"
+                                        data-bs-target="#faq2" aria-expanded="false">
+                                        Which websites work?
+                                    </button>
+                                </h2>
+                                <div id="faq2" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
+                                    <div class="accordion-body">Virtually any website that serves video in a browser —
+                                        news sites, educational platforms, video portals, sports streaming, social
+                                        media, online conferences and more. If the video plays in a standard browser,
+                                        our virtual browser can detect its stream URL.</div>
+                                </div>
+                            </div>
+
+                            <div class="accordion-item">
+                                <h2 class="accordion-header">
+                                    <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse"
+                                        data-bs-target="#faq3" aria-expanded="false">
+                                        What video formats can be detected?
+                                    </button>
+                                </h2>
+                                <div id="faq3" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
+                                    <div class="accordion-body">All common web video formats, including MP4 direct
+                                        links, HLS/M3U8 adaptive streams, MPEG-DASH manifests (.mpd), WebM files and TS
+                                        segment streams. The exact formats available depend on what the target site uses
+                                        for its player.</div>
+                                </div>
+                            </div>
+
+                            <div class="accordion-item">
+                                <h2 class="accordion-header">
+                                    <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse"
+                                        data-bs-target="#faq4" aria-expanded="false">
+                                        How does the virtual browser work?
+                                    </button>
+                                </h2>
+                                <div id="faq4" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
+                                    <div class="accordion-body">When you enter a URL, a dedicated Chromium instance
+                                        launches server-side. Its screen is streamed to you in real time as an
+                                        interactive canvas — you can click, scroll and navigate like a real browser. In
+                                        the background, outgoing network requests are inspected, so video stream URLs are
+                                        identified as they appear and added to the sidebar automatically.</div>
+                                </div>
+                            </div>
+
+                            <div class="accordion-item">
+                                <h2 class="accordion-header">
+                                    <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse"
+                                        data-bs-target="#faq5" aria-expanded="false">
+                                        Do I need to install anything?
+                                    </button>
+                                </h2>
+                                <div id="faq5" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
+                                    <div class="accordion-body">No. It runs entirely in your web browser with no plugins,
+                                        extensions or software to install. It works on any modern browser — Chrome,
+                                        Firefox, Safari and Edge — across desktop, tablet and mobile.</div>
+                                </div>
+                            </div>
+
+                            <div class="accordion-item">
+                                <h2 class="accordion-header">
+                                    <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse"
+                                        data-bs-target="#faq6" aria-expanded="false">
+                                        Are my downloads and browsing private?
+                                    </button>
+                                </h2>
+                                <div id="faq6" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
+                                    <div class="accordion-body">Yes. No video files are stored on our servers; download
+                                        data flows directly from the source to your browser. Each virtual browser session
+                                        is fully isolated and permanently destroyed after it ends. We don't log the URLs
+                                        you visit, the streams you detect, or the files you download.</div>
+                                </div>
+                            </div>
+
+                            <div class="accordion-item">
+                                <h2 class="accordion-header">
+                                    <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse"
+                                        data-bs-target="#faq7" aria-expanded="false">
+                                        Why isn't the video stream being detected?
+                                    </button>
+                                </h2>
+                                <div id="faq7" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
+                                    <div class="accordion-body">
+                                        <p class="mb-2">The most common reasons a stream may not be detected:</p>
+                                        <ul class="mb-0">
+                                            <li><strong>Video not played yet:</strong> press play inside the virtual
+                                                browser — the stream only appears once playback starts.</li>
+                                            <li><strong>DRM-protected content:</strong> videos protected with Widevine or
+                                                PlayReady DRM are encrypted and can't be downloaded in a usable form.</li>
+                                            <li><strong>Page still loading:</strong> wait for the page to fully load
+                                                before playing the video.</li>
+                                            <li><strong>Login required:</strong> if the site needs authentication, sign
+                                                in through the virtual browser first.</li>
+                                        </ul>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div class="accordion-item">
+                                <h2 class="accordion-header">
+                                    <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse"
+                                        data-bs-target="#faq8" aria-expanded="false">
+                                        What is HLS/M3U8 and why does it matter?
+                                    </button>
+                                </h2>
+                                <div id="faq8" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
+                                    <div class="accordion-body">HLS (HTTP Live Streaming) is the most widely used video
+                                        delivery format on the modern web. Instead of a single MP4 file, video is split
+                                        into many small segments described by a playlist (.m3u8), so quality can adapt to
+                                        the viewer's connection. We detect these playlist URLs so you can download the
+                                        stream and convert it into a standard video file.</div>
+                                </div>
+                            </div>
+
+                            <div class="accordion-item">
+                                <h2 class="accordion-header">
+                                    <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse"
+                                        data-bs-target="#faq9" aria-expanded="false">
+                                        Can I download copyrighted videos?
+                                    </button>
+                                </h2>
+                                <div id="faq9" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
+                                    <div class="accordion-body">Please only download videos you have the legal right to
+                                        access and save. Downloading copyrighted content without the rights holder's
+                                        permission is illegal in most jurisdictions. It's designed for your own content,
+                                        content shared by its owner, or videos under open licenses such as Creative
+                                        Commons.</div>
+                                </div>
+                            </div>
+
+                            <div class="accordion-item">
+                                <h2 class="accordion-header">
+                                    <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse"
+                                        data-bs-target="#faq10" aria-expanded="false">
+                                        Is there a limit on how many videos I can fetch?
+                                    </button>
+                                </h2>
+                                <div id="faq10" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
+                                    <div class="accordion-body">There are no daily caps or download-count restrictions.
+                                        You can fetch as many videos as you need. Each session runs in a separate,
+                                        isolated virtual browser instance, so there's no shared state between users.</div>
+                                </div>
+                            </div>
+
+                            <div class="accordion-item">
+                                <h2 class="accordion-header">
+                                    <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse"
+                                        data-bs-target="#faq12" aria-expanded="false">
+                                        How do I download an embedded video?
+                                    </button>
+                                </h2>
+                                <div id="faq12" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
+                                    <div class="accordion-body">Paste the link of the page where the video is embedded,
+                                        not the video file itself. The virtual browser loads the whole page — including
+                                        iframes and third-party players — so when you play the embedded video, its stream
+                                        is detected automatically.</div>
+                                </div>
+                            </div>
+
+                            <div class="accordion-item">
+                                <h2 class="accordion-header">
+                                    <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse"
+                                        data-bs-target="#faq13" aria-expanded="false">
+                                        How do I save a streaming (M3U8) video as MP4?
+                                    </button>
+                                </h2>
+                                <div id="faq13" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
+                                    <div class="accordion-body">Play the video in the virtual browser until an HLS/M3U8
+                                        stream appears in the detected list, choose the quality you want, and download
+                                        it. The stream segments are fetched and joined into a single MP4 file.</div>
+                                </div>
+                            </div>
+
+                            <div class="accordion-item">
+                                <h2 class="accordion-header">
+                                    <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse"
+                                        data-bs-target="#faq14" aria-expanded="false">
+                                        Is there a Chrome extension?
+                                    </button>
+                                </h2>
+                                <div id="faq14" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
+                                    <div class="accordion-body">No. It works entirely in your browser — there's no
+                                        extension to install. Just paste a video page URL above and fetch it.</div>
+                                </div>
+                            </div>
+
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+        <!-- ===================== /FAQs ===================== -->
+
+    </div>
+
+    <footer class="vf-footer">
+        <div class="container">
+            <div class="row g-4">
+                <div class="col-md-5">
+                    <div class="vf-footer-logo">
+                        <img src="images/logo.svg" alt="" width="24" height="24" class="me-2" style="border-radius:6px">
+                        YAVD
+                    </div>
+                    <p class="vf-footer-desc mt-2">Paste any URL and save videos from any website. No registration, no
+                        software needed.
+                    </p>
+                </div>
+                <div class="col-md-2">
+                    <h6 class="fw-semibold mb-3">Product</h6>
+                    <ul class="list-unstyled mb-0">
+                        <li class="mb-2"><a href="/#features" class="vf-footer-link">How It Works</a></li>
+                        <li class="mb-2"><a href="/#use-cases" class="vf-footer-link">Use Cases</a></li>
+                        <li class="mb-2"><a href="/#url-form" class="vf-footer-link">Fetch a Video</a></li>
+                    </ul>
+                </div>
+            </div>
+
+            <hr class="vf-footer-divider">
+
+            <div class="d-flex flex-column flex-sm-row justify-content-between align-items-center gap-2">
+                <p class="text-muted small mb-0">© 2026 YAVD. All rights reserved.</p>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Scripts -->
+    <!-- Third-party libraries from cdnjs (byte-identical to the formerly
+         vendored copies, pinned by version + SRI). No analytics/tracking.
+         The only app-specific scripts stay local: Ws.browser.js (adonis
+         client, no CDN equivalent) and disk.js (minified app core). -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js" integrity="sha384-1H217gwSVyLSIfaLxHbE7dRb3v4mYCKbpQvzx0cegeju1MVsGrX5xXxAvs/HgeFs" crossorigin="anonymous"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/bootstrap/5.1.3/js/bootstrap.bundle.min.js" integrity="sha384-ka7Sk0Gln4gmtz2MlQnikT1wXgYsOg+OMhuP+IlRH9sENBO0LRn5q+8nbTov4+1p" crossorigin="anonymous"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/angular.js/1.8.3/angular.min.js" integrity="sha384-quGekMf1ic6tIOn1GgLl0Pzra4ZkFyTcaDW3hZRjORqPQe3HnTKGl+lNPpuh7Lwv" crossorigin="anonymous"></script>
+    <!-- Must load before Ws.browser.js: Ws uses regeneratorRuntime from this polyfill. -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-polyfill/6.26.0/polyfill.min.js" integrity="sha384-Ui1pvNxCzO7LqnfgsWJ2ndsgpJPrWVTg7DCIag+do29np24E7Jyy6A09M3JUuLQf" crossorigin="anonymous"></script>
+    <!-- collect shim: disk.js only ever calls collect(arr).firstWhere("id", v)
+         (strict equality, first match, null if none). The 94KB collect.min.js
+         bundle is no longer needed; this covers the sole use without any
+         analytics/insights. Keep before disk.js. -->
+    <script>
+        window.collect = function (arr) {
+            return {
+                firstWhere: function (key, operator, value) {
+                    var expected = value === undefined ? operator : value;
+                    var items = Array.isArray(arr) ? arr : [];
+                    for (var i = 0; i < items.length; i++) {
+                        if (items[i] && items[i][key] === expected) return items[i];
+                    }
+                    return null;
+                }
+            };
+        };
+    </script>
+    <script src="js/Ws.browser.js"></script>
+    <script>
+        // Derive all worker/WS origins from the page origin so the frontend works
+        // from any host/port (localhost:8000 in Docker, LAN IP, custom port, ...).
+        // Behind the nginx frontend container, /api and /adonis-ws are proxied to
+        // the backend on the same origin, so these values stay same-origin.
+        var VF_ORIGIN = window.location.origin
+        var WORKER_DOMAIN = VF_ORIGIN
+        var WS_DOMAIN = (window.location.protocol === 'https:' ? 'wss://' : 'ws://') + window.location.host
+        var USER_AGENT = { "is": { "chrome": true, "firefox": false, "ie": false, "mobile_safari": false, "mozilla": false, "opera": false, "safari": false, "webkit": true, "android": false, "version": "537.36" }, "is_mobile": false }
+        var CF_WORKER_DOMAIN = VF_ORIGIN
+        // Current language URL prefix ('' for English, '/de', ...); see Helper.localizedPath.
+        var VF_LOCALE_PREFIX = ''
+        var AUTO_CF_PREVIEW_CHECK = 'true' !== 'false'
+        // ?worker= pins a worker and skips assignment; disabled for local deploy.
+        window.VF_ALLOW_WORKER_OVERRIDE = false
+    </script>
+
+    <script src="js/disk.js"></script>
+</body>
+
+</html>

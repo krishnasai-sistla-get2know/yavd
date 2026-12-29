@@ -1,0 +1,39 @@
+# Local deploy: frontend (nginx, port 8000) proxies /api, /adonis-ws and the
+# download pages to the backend service. Same-origin on http://localhost:8000,
+# so the frontend's derived origins and /api/assign-worker all line up.
+#
+#   docker compose up --build
+#   open http://localhost:8000
+
+services:
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Containerfile
+    ports:
+      - "8000:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Containerfile
+    environment:
+      # Origin advertised to clients via /api/assign-worker (drives the WS URL).
+      # Must be the public URL of the frontend, not the backend's internal port.
+      PUBLIC_ORIGIN: http://localhost:8000
+      # No-persistence: the registry is in-memory and downloads are deleted
+      # once delivered (plus a startup wipe), so /app/data is container-local
+      # scratch space — deliberately NOT bind-mounted to the host.
+      DATA_DIR: /app/data
+      DOWNLOADS_DIR: /app/data/downloads
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8000/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped

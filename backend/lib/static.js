@@ -1,0 +1,90 @@
+'use strict';
+
+/**
+ * Static frontend serving (local-dev mode). In Docker, nginx serves
+ * these files; this handler is only used when `node server.js` runs
+ * directly. Never serves backend internals, /data, or dotfiles.
+ */
+
+const fs = require('fs');
+const path = require('path');
+const config = require('./config');
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.eot': 'application/vnd.ms-fontobject',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mp3': 'audio/mpeg',
+  '.txt': 'text/plain; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+};
+
+function sendJson(res, code, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(body),
+    'cache-control': 'no-store',
+  });
+  res.end(body);
+}
+
+function serveStatic(req, res, pathname) {
+  let rel;
+  try {
+    rel = decodeURIComponent(pathname);
+  } catch (_) {
+    return sendJson(res, 400, { status: 'error', message: 'Bad request' });
+  }
+  if (rel.endsWith('/')) rel += 'index.html';
+  if (
+    rel === '/backend' || rel.startsWith('/backend/') ||
+    rel === '/data' || rel.startsWith('/data/') ||
+    /(^|\/)\.[^/]/.test(rel)
+  ) {
+    return sendJson(res, 404, { status: 'error', message: 'Not found' });
+  }
+  const filePath = path.normalize(path.join(config.STATIC_ROOT, rel));
+  if (filePath !== path.join(config.STATIC_ROOT, 'index.html') &&
+      !filePath.startsWith(config.STATIC_ROOT + path.sep)) {
+    return sendJson(res, 403, { status: 'error', message: 'Forbidden' });
+  }
+  fs.stat(filePath, (err, st) => {
+    if (err || !st.isFile()) return sendJson(res, 404, { status: 'error', message: 'Not found' });
+    const ext = path.extname(filePath).toLowerCase();
+    // Immutable assets get a long cache; HTML stays no-cache.
+    const cacheControl =
+      ext === '.html' ? 'no-cache' :
+      ['.js', '.css', '.woff2', '.woff', '.ttf', '.otf', '.svg', '.png', '.jpg', '.jpeg', '.ico', '.webp'].includes(ext)
+        ? 'public, max-age=31536000, immutable' : 'no-cache';
+    res.writeHead(200, {
+      'content-type': MIME[ext] || 'application/octet-stream',
+      'content-length': st.size,
+      'cache-control': cacheControl,
+      'x-content-type-options': 'nosniff',
+    });
+    if (req.method === 'HEAD') return res.end();
+    const stream = fs.createReadStream(filePath);
+    stream.on('error', () => res.destroy());
+    stream.pipe(res);
+  });
+}
+
+module.exports = { serveStatic, MIME, sendJson };
