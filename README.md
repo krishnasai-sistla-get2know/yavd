@@ -1,5 +1,7 @@
 # YAVD — Yet Another Video Downloader
 
+[![Build & publish containers](https://github.com/krishnasai-sistla-get2know/yavd/actions/workflows/build-and-publish.yml/badge.svg)](https://github.com/krishnasai-sistla-get2know/yavd/actions/workflows/build-and-publish.yml)
+
 A self-contained, fully local build of **YAVD** (Yet Another Video Downloader). It pairs the
 original AngularJS frontend (`frontend/`) with a **local Node backend** (`backend/`) that replaces
 the original remote backend, so browsing, live page rendering, video detection, preview,

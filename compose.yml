@@ -10,6 +10,7 @@ services:
     build:
       context: ./frontend
       dockerfile: Containerfile
+    image: ghcr.io/krishnasai-sistla-get2know/yavd-frontend:main
     ports:
       - "8000:80"
     depends_on:
@@ -21,6 +22,7 @@ services:
     build:
       context: ./backend
       dockerfile: Containerfile
+    image: ghcr.io/krishnasai-sistla-get2know/yavd-backend:main
     environment:
       # Origin advertised to clients via /api/assign-worker (drives the WS URL).
       # Must be the public URL of the frontend, not the backend's internal port.

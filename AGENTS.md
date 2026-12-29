@@ -103,6 +103,7 @@ headed browser under Xvfb; the JS-level markers above are what the common
 anti-bot checks actually test.
 
 ## Gotchas (learned the hard way)
+- **This repo is a SHA-256 object-format git repo** (`extensions.objectformat=sha256`, 64-hex IDs). `actions/checkout@v4` fails on it with `fatal: couldn't find remote ref <64-char-id>` (it inits an SHA-1 workspace). The workflow must use `actions/checkout@v6`+, which inits SHA-256 workspaces for SHA-256 repos. Don't downgrade checkout to v4 or earlier.
 - **Compose build files**: the repo uses `Containerfile`, not `Dockerfile` — `compose.yml` must set `build.dockerfile: Containerfile` for each service (it failed with "open Dockerfile: no such file or directory" otherwise).
 - **ffmpeg progress units**: ffmpeg emits `out_time_us` (microseconds) and, in some builds, a mislabelled `out_time_ms` that ALSO carries microseconds. `mux.js` prefers `out_time_us` and divides by `1e6`. Don't "fix" it back to `/1000` — that produced `11:05:20` elapsed for a 40s clip.
 - **`index.html` needs the polyfill before `Ws.browser.js`**, or `adonis.Ws` is undefined (`regeneratorRuntime is not defined`) and the download page silently fails.
