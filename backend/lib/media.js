@@ -15,15 +15,28 @@ const urlSafety = require('./urlSafety');
 const USER_AGENT = config.USER_AGENT;
 const probeCache = new Map(); // url -> {duration, at}
 
-async function headSize(url) {
+/**
+ * Validate a Referer value (hotlink-protected CDNs 403 without one).
+ * http(s) URLs only; CR/LF stripped so a crafted URL can't inject headers.
+ */
+function cleanReferer(referer) {
+  const r = typeof referer === 'string' ? referer.trim() : '';
+  if (!/^https?:\/\/\S+$/i.test(r)) return '';
+  return r.replace(/[\r\n]+/g, '');
+}
+
+async function headSize(url, referer) {
   try {
     await urlSafety.assertPublicUrl(url);
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 5000);
+    const headers = { 'user-agent': USER_AGENT };
+    const ref = cleanReferer(referer);
+    if (ref) headers.referer = ref;
     const res = await fetch(url, {
       method: 'HEAD',
       signal: ctrl.signal,
-      headers: { 'user-agent': USER_AGENT },
+      headers,
     });
     clearTimeout(timer);
     const len = Number(res.headers.get('content-length') || 0);
@@ -54,7 +67,7 @@ async function fetchImage(url) {
 }
 
 /** ffprobe duration of a remote media URL; 0 on failure/timeout. Cached. */
-function probeDuration(url, timeoutMs = 6000) {
+function probeDuration(url, referer, timeoutMs = 6000) {
   const cached = probeCache.get(url);
   if (cached && Date.now() - cached.at < 5 * 60 * 1000) return Promise.resolve(cached.duration);
   return (async () => {
@@ -75,9 +88,15 @@ function probeDuration(url, timeoutMs = 6000) {
       };
       let proc;
       try {
+        const args = ['-v', 'error', '-print_format', 'json', '-show_format'];
+        const ref = cleanReferer(referer);
+        if (ref) {
+          args.push('-user_agent', USER_AGENT, '-headers', 'Referer: ' + ref + '\r\n');
+        }
+        args.push(url);
         proc = execFile(
           'ffprobe',
-          ['-v', 'error', '-print_format', 'json', '-show_format', url],
+          args,
           { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 },
           (err, stdout) => {
             if (err) return finish(0);

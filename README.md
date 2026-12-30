@@ -72,7 +72,9 @@ npm test                   # node:test suite (detect/store/urlSafety/auth/config
 ```
 
 In this mode the backend serves the static frontend from `frontend/` itself, single port,
-same as before. Then open **http://localhost:8000**.
+same as before. The `.min.js`/`.min.css` companions are not checked in (they are minified at
+image build by `frontend/Containerfile`); in this mode the backend serves the readable
+sources for those URLs automatically. Then open **http://localhost:8000**.
 
 ## Usage
 
@@ -124,13 +126,17 @@ frontend/
   nginx.conf              # static serving + reverse proxy to backend
   index.html              # the whole frontend (AngularJS)
   js/
-    disk.js               # app core (de-minified) — WS client, detection UI, download flow
-    Ws.browser.js         # adonis-websocket client (de-minified; vendored bundle)
-    Ws.browser.js, disk.js           # local-only (adonis client + app core)
-    jquery/bootstrap/angular/polyfill # cdnjs, pinned + SRI (no vendored copies)
+    disk.js               # app core source (de-minified) — WS client, detection UI, download flow
+    Ws.browser.js         # adonis-websocket client source (de-minified; vendored bundle)
+    regenerator-runtime.min.js  # vendored polyfill — must load before Ws.browser.min.js
+    disk.min.js           # minified companion — generated at image build (Containerfile), not in repo
+    Ws.browser.min.js     # minified companion — generated at image build; what the pages load
+    jquery/bootstrap/angular    # cdnjs, pinned + SRI (no vendored copies)
     collect                        # tiny inline shim (firstWhere only)
   css/app.css             # monochrome design system (hand-authored, slim)
-  # Bootstrap Icons 1.13.1 via cdnjs (SRI-pinned) — no local icon files
+  css/app.min.css         # minified copy — generated at image build (Containerfile), not in repo; inlined into both pages' <head>
+  css/icons.css           # Bootstrap Icons 1.13.1 subset — 4.2KB woff2 as a data: URI, inlined
+  fonts/bootstrap-icons.woff2  # icon-font source for regenerating icons.css (not served)
   images/                 # logo.svg, hero.svg, logo.ico, blank.jpeg (thumbnail fallback)
 backend/
   Containerfile           # node + ffmpeg + Playwright Chromium image
@@ -190,5 +196,5 @@ data/                     # runtime scratch (temporary muxed downloads) — giti
 ## Development notes
 
 See **`AGENTS.md`** for architecture details, load-order constraints, the WS frame
-format, and the gotchas learned while building this (ffmpeg progress units, polyfill
-ordering, attachment navigation, session cleanup).
+format, and the gotchas learned while building this (ffmpeg progress units,
+regenerator-runtime ordering, attachment navigation, session cleanup).

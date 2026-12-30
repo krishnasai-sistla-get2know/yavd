@@ -345,6 +345,7 @@ class Session {
       website: safeHost(pageUrl),
       display_url: vf.url,
       url: vf.url,
+      referer: pageUrl || undefined,
       proxy_url: '/api/video-stream/' + this.uid + '/' + this._pendingId,
       worker_domain: ORIGIN,
       demuxed: false,
@@ -390,7 +391,7 @@ class Session {
     // Best-effort size estimate: first segment size x segment count, or
     // bandwidth x duration when only a master playlist was available.
     if (info.segmentUrls.length && info.duration > 0) {
-      const segSize = await media.headSize(info.segmentUrls[0]);
+      const segSize = await media.headSize(info.segmentUrls[0], this.pageUrl);
       if (segSize > 0) video.estimate_size = Math.round(segSize * info.segmentUrls.length);
     } else if (info.bandwidth > 0 && info.duration > 0) {
       video.estimate_size = Math.round((info.bandwidth * info.duration) / 8);
@@ -425,9 +426,9 @@ class Session {
   async _buildStreamVideo(url, resHeaders) {
     const video = this._baseVideo('stream', url);
     let len = Number((resHeaders && resHeaders['content-length']) || 0);
-    if (!Number.isFinite(len) || len <= 0) len = await media.headSize(url);
+    if (!Number.isFinite(len) || len <= 0) len = await media.headSize(url, this.pageUrl);
     if (Number.isFinite(len) && len > 0) video.estimate_size = len;
-    const dur = await media.probeDuration(url);
+    const dur = await media.probeDuration(url, this.pageUrl);
     if (dur > 0) video.duration = Math.round(dur);
     return video;
   }
@@ -444,6 +445,9 @@ class Session {
       website: safeHost(this.pageUrl),
       display_url: url,
       url,
+      // Host page URL — mux.js sends it as the ffmpeg Referer header because
+      // many CDNs 403 direct media requests without it (hotlink protection).
+      referer: this.pageUrl || undefined,
       proxy_url: '/api/video-stream/' + this.uid + '/' + this._pendingId,
       worker_domain: ORIGIN,
       demuxed: false,

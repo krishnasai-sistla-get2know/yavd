@@ -23,6 +23,9 @@ services:
       context: ./backend
       dockerfile: Containerfile
     image: ghcr.io/krishnasai-sistla-get2know/yavd-backend:main
+    dns:
+      - 94.140.14.14
+      - 94.140.15.15
     environment:
       # Origin advertised to clients via /api/assign-worker (drives the WS URL).
       # Must be the public URL of the frontend, not the backend's internal port.

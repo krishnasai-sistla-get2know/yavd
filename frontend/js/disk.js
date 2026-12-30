@@ -4367,3 +4367,13 @@ app.constant("VIDEO_HIGHLIGHT_WINDOW_MS", 1e4), app.factory("VideoService", [ "S
         }
     };
 } ]);
+
+// Explicit bootstrap: this file is deferred, and so is everything else on
+// the page — Angular's auto-bootstrap (jQuery.ready -> angularInit) can run
+// before the module above is registered, which used to throw
+// [$injector:modulerr] and leave the page ng-cloaked. Bootstrapping right
+// here ties the injector to module registration; the guard keeps it
+// idempotent.
+if (!angular.element(document.body).injector()) {
+    angular.bootstrap(document.body, ["app"]);
+}

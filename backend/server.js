@@ -186,6 +186,11 @@ async function handleVideoStream(req, res, uid, id) {
   }
 
   const headers = { 'user-agent': USER_AGENT, accept: '*/*' };
+  // Referer-based hotlink protection: many CDNs 403 direct media requests
+  // without a Referer from the host page (the worker records it as video.referer).
+  if (typeof video.referer === 'string' && /^https?:\/\/\S+$/i.test(video.referer)) {
+    headers.referer = video.referer.replace(/[\r\n]+/g, '');
+  }
   if (req.headers.range) headers.range = String(req.headers.range);
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 20000);

@@ -84,8 +84,21 @@ function tail(str, n) {
   return str.length > n ? str.slice(-n) : str;
 }
 
+/**
+ * Some CDNs reject requests without a matching Referer (hotlink protection —
+ * cdnNN hosts 403 without a Referer from the .com site). The worker records 
+ * the host page URL as `video.referer`; when present it is sent to 
+ * ffmpeg/ffprobe as the Referer header.
+ */
+function cleanReferer(video) {
+  const r = video && typeof video.referer === 'string' ? video.referer.trim() : '';
+  if (!/^https?:\/\/\S+$/i.test(r)) return '';
+  // Strip CR/LF so a crafted page URL cannot inject extra headers.
+  return r.replace(/[\r\n]+/g, '');
+}
+
 /** Probe duration + audio codec of a source URL; best effort. */
-async function probeSource(url, timeoutMs = 8000) {
+async function probeSource(url, referer, timeoutMs = 8000) {
   try {
     await urlSafety.assertPublicUrl(url);
   } catch (err) {
@@ -101,9 +114,14 @@ async function probeSource(url, timeoutMs = 8000) {
     };
     let proc;
     try {
+      const args = ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams'];
+      if (referer) {
+        args.push('-user_agent', USER_AGENT, '-headers', 'Referer: ' + referer + '\r\n');
+      }
+      args.push(url);
       proc = execFile(
         'ffprobe',
-        ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', url],
+        args,
         { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 },
         (err, stdout) => {
           if (err) return finish({ duration: 0, audioCodec: '' });
@@ -199,13 +217,17 @@ function runJob(job) {
     '-nostats',
     '-user_agent', USER_AGENT,
   ];
+  // Referer-based hotlink protection: some CDNs 403 without a Referer from
+  // the host page. Per-input option — set it before every -i so it applies
+  // to both the video and the audio input.
+  const refArgs = job.referer ? ['-headers', 'Referer: ' + job.referer + '\r\n'] : [];
   // Extractor videos arrive as a separate video-only + audio-only format
   // (no muxed format exists), so feed both inputs and take one stream
   // from each.
   if (job.audioUrl) {
-    args.push('-i', job.sourceUrl, '-i', job.audioUrl, '-map', '0:v:0', '-map', '1:a:0', '-shortest');
+    args.push(...refArgs, '-i', job.sourceUrl, ...refArgs, '-i', job.audioUrl, '-map', '0:v:0', '-map', '1:a:0', '-shortest');
   } else {
-    args.push('-i', job.sourceUrl);
+    args.push(...refArgs, '-i', job.sourceUrl);
   }
   args.push('-c', 'copy');
   // ADTS->ASC bitstream filter is only correct for AAC-in-ADTS sources
@@ -363,6 +385,8 @@ function start(uid, id, sourceUrl, video, emit) {
     sourceUrl,
     audioUrl,
     video: video || null,
+    // Referer for hotlink-protected CDNs (host page URL recorded by the worker).
+    referer: cleanReferer(video),
     outFile: path.join(DOWNLOADS_DIR, uid + '_' + id + '.mp4'),
     state: 'analyzing',
     phase: 'Analyzing source…',
@@ -380,7 +404,7 @@ function start(uid, id, sourceUrl, video, emit) {
   jobs.set(k, job);
 
   (async () => {
-    const probe = await probeSource(sourceUrl);
+    const probe = await probeSource(sourceUrl, job.referer);
     const cur = jobs.get(k);
     if (cur !== job) return; // replaced
     if (probe.blocked) { fail(job, 'Blocked source: ' + probe.blocked); return; }

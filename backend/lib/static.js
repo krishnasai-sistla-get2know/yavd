@@ -46,6 +46,24 @@ function sendJson(res, code, obj) {
   res.end(body);
 }
 
+/**
+ * fs.stat with a local-dev fallback. The minified companions (js/disk.min.js,
+ * js/Ws.browser.min.js, css/app.min.css) are generated at container-build time
+ * by frontend/Containerfile and are not checked in, so they don't exist when
+ * `node server.js` runs directly. Serve the readable source instead of 404.
+ */
+function statWithMinSourceFallback(filePath, cb) {
+  fs.stat(filePath, (err, st) => {
+    if (!err && st.isFile()) return cb(null, filePath, st);
+    if (!/\.min\.[a-z]+$/i.test(filePath)) return cb(err, st);
+    const source = filePath.replace(/\.min\.([a-z]+)$/i, '.$1');
+    fs.stat(source, (err2, st2) => {
+      if (!err2 && st2.isFile()) return cb(null, source, st2);
+      cb(err, st);
+    });
+  });
+}
+
 function serveStatic(req, res, pathname) {
   let rel;
   try {
@@ -66,9 +84,9 @@ function serveStatic(req, res, pathname) {
       !filePath.startsWith(config.STATIC_ROOT + path.sep)) {
     return sendJson(res, 403, { status: 'error', message: 'Forbidden' });
   }
-  fs.stat(filePath, (err, st) => {
-    if (err || !st.isFile()) return sendJson(res, 404, { status: 'error', message: 'Not found' });
-    const ext = path.extname(filePath).toLowerCase();
+  statWithMinSourceFallback(filePath, (err, resolved, st) => {
+    if (err || !st || !st.isFile()) return sendJson(res, 404, { status: 'error', message: 'Not found' });
+    const ext = path.extname(resolved).toLowerCase();
     // Immutable assets get a long cache; HTML stays no-cache.
     const cacheControl =
       ext === '.html' ? 'no-cache' :
@@ -81,7 +99,7 @@ function serveStatic(req, res, pathname) {
       'x-content-type-options': 'nosniff',
     });
     if (req.method === 'HEAD') return res.end();
-    const stream = fs.createReadStream(filePath);
+    const stream = fs.createReadStream(resolved);
     stream.on('error', () => res.destroy());
     stream.pipe(res);
   });
