@@ -10,6 +10,10 @@ const path = require('path');
 const HLS_MIME_RE = /application\/vnd\.apple\.mpegurl|x-mpegurl|i-audio\/mpegurl/i;
 const DASH_MIME_RE = /application\/dash\+xml/i;
 const VIDEO_MIME_RE = /^video\//i;
+// The host's videoplayback responses carry this non-standard type (the
+// < video> element itself uses a blob: URL, so only the response sniffer
+// can see it). Treated as a plain stream.
+const UMP_MIME_RE = /application\/vnd\.yt-ump/i;
 // Direct media files. Note: .ts segments are NOT classified here — the worker
 // filters them out explicitly so HLS segments don't each become a "video".
 const MEDIA_EXT_RE = /\.(mp4|m4v|webm|mkv|avi|mov|flv|wmv|ogv|3gp|m3u8|mpd)(?=\?|#|$)/i;
@@ -23,6 +27,7 @@ function classifyMedia(url, contentType) {
   const ct = String(contentType || '').split(';')[0].trim().toLowerCase();
   if (HLS_MIME_RE.test(ct) || /\.m3u8(?=\?|#|$)/i.test(url)) return 'hls';
   if (DASH_MIME_RE.test(ct) || /\.mpd(?=\?|#|$)/i.test(url)) return 'dash';
+  if (UMP_MIME_RE.test(ct)) return 'stream';
   if (VIDEO_MIME_RE.test(ct) || MEDIA_EXT_RE.test(url)) return 'stream';
   return null;
 }

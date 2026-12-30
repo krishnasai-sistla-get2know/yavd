@@ -2,10 +2,16 @@
 # Pinned Node (see .nvmrc / package.json engines) — no floating tags.
 FROM node:22.14.0-bookworm-slim
 
-# ffmpeg for download/mux jobs
+# ffmpeg for download/mux jobs; curl fetches the yt-dlp binary below.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg \
+ && apt-get install -y --no-install-recommends ffmpeg curl ca-certificates \
  && rm -rf /var/lib/apt/lists/*
+
+# extractor binary (yt-dlp, standalone Linux binary, pinned) for extractor detection: resolves
+# single videos, playlists and channels into their best video+audio formats.
+RUN curl -L --fail -o /usr/local/bin/yt-dlp \
+      https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_linux \
+ && chmod +x /usr/local/bin/yt-dlp
 
 WORKDIR /app
 

@@ -198,9 +198,16 @@ function runJob(job) {
     '-progress', 'pipe:1',
     '-nostats',
     '-user_agent', USER_AGENT,
-    '-i', job.sourceUrl,
-    '-c', 'copy',
   ];
+  // Extractor videos arrive as a separate video-only + audio-only format
+  // (no muxed format exists), so feed both inputs and take one stream
+  // from each.
+  if (job.audioUrl) {
+    args.push('-i', job.sourceUrl, '-i', job.audioUrl, '-map', '0:v:0', '-map', '1:a:0', '-shortest');
+  } else {
+    args.push('-i', job.sourceUrl);
+  }
+  args.push('-c', 'copy');
   // ADTS->ASC bitstream filter is only correct for AAC-in-ADTS sources
   // (HLS/TS). MP4 sources already store AAC in ASC form.
   if (job.needsBsf) args.push('-bsf:a', 'aac_adtstoasc');
@@ -280,6 +287,21 @@ function runJob(job) {
  *  - error -> restarts a fresh job
  */
 function start(uid, id, sourceUrl, video, emit) {
+  // An extractor video is a video-only format plus its separate audio-only
+  // format; keep the audio URL so runJob can merge the two.
+  const audioUrl = (video && video.audio_url) || null;
+  if (audioUrl && !urlSafety.checkUrl(audioUrl).ok) {
+    const badAudio = {
+      uid, id, sourceUrl, video: video || null, audioUrl,
+      outFile: path.join(DOWNLOADS_DIR, uid + '_' + id + '.mp4'),
+      state: 'error', phase: 'Blocked', pct: 0, outTimeSec: 0, totalDuration: 0,
+      startedAt: Date.now(), finishedAt: 0, lastEmitAt: 0, proc: null,
+      error: 'Blocked audio source', emit: emit || null, needsBsf: false,
+    };
+    jobs.set(jobKey(uid, id), badAudio);
+    fail(badAudio, 'Blocked audio source');
+    return badAudio;
+  }
   // Sync SSRF check + enforced caps before creating any job state.
   const syncCheck = urlSafety.checkUrl(sourceUrl);
   if (!syncCheck.ok) {
@@ -339,6 +361,7 @@ function start(uid, id, sourceUrl, video, emit) {
     uid,
     id,
     sourceUrl,
+    audioUrl,
     video: video || null,
     outFile: path.join(DOWNLOADS_DIR, uid + '_' + id + '.mp4'),
     state: 'analyzing',

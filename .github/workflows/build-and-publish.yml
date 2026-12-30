@@ -90,6 +90,6 @@ jobs:
         if: github.event_name == 'push'
         uses: actions/delete-package-versions@v5
         with:
-          package-name: ${{ github.repository }}-${{ matrix.image }}
+          package-name: ${{ github.event.repository.name }}-${{ matrix.image }}
           package-type: container
           min-versions-to-keep: 3 # keep recent digests so tagged releases survive; only old ones are pruned

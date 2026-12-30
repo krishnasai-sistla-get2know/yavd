@@ -3,7 +3,7 @@
 Local full-stack app: the frontend (`frontend/index.html`, AngularJS) plus a **local Node backend** in `backend/`. Two services, each with its own `Containerfile`, wired by `compose.yml` in the repo root:
 
 - **frontend** (nginx, published on host port **8000**): serves the static site AND reverse-proxies `/api/`, `/adonis-ws`, `/download-hls`, `/download-mp4` to the backend (`frontend/nginx.conf`). Same-origin on `http://localhost:8000` — no CORS, no `?worker=` pin.
-- **backend** (node + ffmpeg + Playwright Chromium): internal port 8000, not published. In local dev (no Docker) it also serves the static frontend from `frontend/` itself (single process, single port).
+- **backend** (node + ffmpeg + Playwright Chromium + yt-dlp 2026.12.12): internal port 8000, not published. In local dev (no Docker) it also serves the static frontend from `frontend/` itself (single process, single port). Extractor detection goes through `backend/lib/extractor.js` (`yt-dlp -j`, streamed one JSON per entry): the `< video>` src is a `blob:` URL and responses carry `application/vnd.yt-ump`, so generic DOM/response detection is suppressed on extractor URLs; each entry (single video, playlist or channel) delivers its best H.264 video-only + best m4a audio-only format, and `mux.js` merges the two with ffmpeg (`-map 0:v:0 -map 1:a:0 -shortest`).
 
 Git repo exists (single `init` commit). `.gitignore` excludes `backend/node_modules/`, `backend/data/`, `data/` (runtime state). No build system, no test tooling in-repo (e2e harness lives in `/tmp/opencode`).
 
@@ -77,7 +77,7 @@ Packet types: `0`=OPEN (`{clientInterval}`), `1`=JOIN, `2`=LEAVE, `3`=JOIN_ACK, 
 ## Stealth / anti-bot bypass (host sites' anti-bot protection)
 
 The worker browser must look like a real Chrome window to the target site
-(YouTube, Cloudflare, DataDome, ...), not an automation harness. A plain
+(video sites, Cloudflare, DataDome, ...), not an automation harness. A plain
 headless Playwright Chromium fails every fingerprint check:
 
 - `channel: 'chromium'` (full Chromium in Playwright's "new headless" mode,

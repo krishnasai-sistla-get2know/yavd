@@ -5,7 +5,7 @@
  *
  * Goal: make the headless browser look like a real Chrome window to the
  * target site's anti-bot / fingerprint checks (Cloudflare, DataDome,
- * YouTube, ...), instead of an obvious automation harness.
+ * video sites, ...), instead of an obvious automation harness.
  *
  * Launch-side (see browserWorker.getBrowser):
  *   - `channel: 'chromium'` selects the full Chromium binary in Playwright's

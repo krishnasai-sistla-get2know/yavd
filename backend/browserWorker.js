@@ -31,6 +31,7 @@ const stealth = require('./lib/stealth');
 const config = require('./lib/config');
 const media = require('./lib/media');
 const urlSafety = require('./lib/urlSafety');
+const extractor = require('./lib/extractor');
 
 const VIEWPORT = { width: 1280, height: 720 };
 const PUMP_MS = 250;         // server frame pump interval (~4 fps backbone)
@@ -147,6 +148,7 @@ class Session {
     this._animAt = 0;
     this._animatingCached = false;
     this.detected = new Set();
+    this._suppressGeneric = false;
     this.lastUserInputAt = 0;
     this.pageUrl = '';
     this.pageTitle = '';
@@ -182,7 +184,16 @@ class Session {
       // Partial/failed loads still produce frames; don't abort the session.
     }
     await this._emitPageInfo();
+    // Extractor pages are handled by the extractor binary only: suppress generic
+    // DOM/response detection from the start so _scanDom cannot race
+    // ahead of _scanExtractor and deliver a duplicate.
+    try {
+      this._suppressGeneric = extractor.isExtractorUrl(this.page.url());
+    } catch (_) {
+      this._suppressGeneric = false;
+    }
     this._scanDom();
+    this._scanExtractor();
     this._startPump();
     this._tick(); // seed the first frame
   }
@@ -227,6 +238,12 @@ class Session {
   // ---- media detection -------------------------------------------------------
 
   async _onResponse(res) {
+    if (this._suppressGeneric) return;
+    // Host videoplayback responses are handled by the extractor binary; ignore them
+    // even before the suppression flag is set (responses during goto).
+    try {
+      if (extractor.isExtractorUrl(this.page.url())) return;
+    } catch (_) {}
     const url = res.url();
     if (!url || !/^https?:/i.test(url)) return;
     let ct = '';
@@ -241,7 +258,13 @@ class Session {
   }
 
   async _scanDom() {
-    if (this.closed || !this.page) return;
+    if (this.closed || !this.page || this._suppressGeneric) return;
+    // Extractor pages are handled by the extractor binary: the < video> src is a blob:
+    // URL (or a transient videoplayback URL) — never scan it, even on
+    // load/framenavigated callbacks that fire before the flag is set.
+    try {
+      if (extractor.isExtractorUrl(this.page.url())) return;
+    } catch (_) {}
     let items = [];
     try {
       items = await this.page.evaluate(() => {
@@ -266,6 +289,74 @@ class Session {
       if (!kind || kind === 'dash' || detect.isSegmentUrl(src)) continue;
       await this._processMedia(src, kind, {}, item);
     }
+  }
+
+  // ---- Extractor (via the extractor binary) --------------------------------
+  //
+  // The host's < video> src is a blob: URL and its videoplayback responses
+  // carry `application/vnd.yt-ump`, so neither DOM scan nor response
+  // sniffing sees a usable stream. The extractor binary resolves the page (single video,
+  // playlist or channel) into entries with a best video-only + best
+  // audio-only format; we deliver one video per entry. Generic detection
+  // is suppressed while extraction runs and re-enabled if it fails.
+
+  async _scanExtractor() {
+    if (this.closed || !this.page) return;
+    let pageUrl = '';
+    try {
+      pageUrl = this.page.url();
+    } catch (_) {
+      return;
+    }
+    if (!extractor.isExtractorUrl(pageUrl)) return;
+    this._suppressGeneric = true;
+    let delivered = 0;
+    try {
+      await extractor.extractStreaming(pageUrl, (entry) => {
+        if (this.closed) return;
+        const video = this._buildExtractorVideo(entry, pageUrl);
+        if (video) {
+          delivered += 1;
+          this._deliver(video);
+        }
+      });
+    } catch (_) {}
+    if (!delivered) {
+      this._suppressGeneric = false;
+      this._scanDom();
+    }
+  }
+
+  _buildExtractorVideo(entry, pageUrl) {
+    if (!entry || !entry.videoFormat || !entry.videoFormat.url) return null;
+    const key = 'ex:' + (entry.id || entry.videoFormat.url);
+    if (this.detected.has(key)) return null;
+    this.detected.add(key);
+    const vf = entry.videoFormat;
+    const af = entry.audioFormat || null;
+    const video = {
+      id: detect.randomId(),
+      uid: this.uid,
+      ext: vf.ext === 'm3u8' ? 'hls' : 'stream',
+      quality: vf.height ? vf.height + 'p' : '',
+      duration: Math.round(entry.duration || 0),
+      estimate_size: (Number(vf.filesize) || 0) + (af ? Number(af.filesize) || 0 : 0),
+      domain: safeHost(vf.url),
+      website: safeHost(pageUrl),
+      display_url: vf.url,
+      url: vf.url,
+      proxy_url: '/api/video-stream/' + this.uid + '/' + this._pendingId,
+      worker_domain: ORIGIN,
+      demuxed: false,
+      title: entry.title || '',
+      ad: false,
+      verifiedPlaylist: false,
+      detectedAfterUserGesture:
+        this.lastUserInputAt > 0 && Date.now() - this.lastUserInputAt <= HIGHLIGHT_WINDOW_MS,
+      audio_url: af ? af.url : undefined,
+      thumbnail_url: entry.thumbnail || undefined,
+    };
+    return video;
   }
 
   async _processMedia(url, kind, resHeaders, hint) {
@@ -378,16 +469,23 @@ class Session {
     if (this.closed || !this.page) return;
     try {
       let buf = null;
+      // Extractor entries carry their own thumbnail (a page screenshot would
+      // be the playlist page for every entry).
+      if (video && video.thumbnail_url && /^https?:/i.test(video.thumbnail_url)) {
+        buf = await media.fetchImage(video.thumbnail_url);
+      }
       let poster = '';
-      try {
-        poster = await this.page.evaluate(() => {
-          const v = document.querySelector('video');
-          if (!v) return '';
-          const source = v.querySelector('source');
-          return v.poster || (source && source.src) || '';
-        });
-      } catch (_) {}
-      if (poster && /^https?:/i.test(poster)) buf = await media.fetchImage(poster);
+      if (!buf) {
+        try {
+          poster = await this.page.evaluate(() => {
+            const v = document.querySelector('video');
+            if (!v) return '';
+            const source = v.querySelector('source');
+            return v.poster || (source && source.src) || '';
+          });
+        } catch (_) {}
+      }
+      if (!buf && poster && /^https?:/i.test(poster)) buf = await media.fetchImage(poster);
       if (!buf) buf = await this.page.screenshot({ type: 'jpeg', quality: 35 });
       if (buf && buf.length > 0) {
         this.hooks.emit('videoThumbnail', { id: video.id, thumbnail: buf.toString('base64') });
