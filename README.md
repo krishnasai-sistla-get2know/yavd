@@ -7,6 +7,14 @@ original AngularJS frontend (`frontend/`) with a **local Node backend** (`backen
 the original remote backend, so browsing, live page rendering, video detection, preview,
 and download all run on your own machine — no external services, no accounts.
 
+**Live frontend (GitHub Pages):** <https://krishnasai-sistla-get2know.github.io/yavd/>
+
+Published from `frontend/` by the `pages` job in `.github/workflows/build-and-publish.yml`
+on pushes to `main` (the minified `.min.js`/`.min.css` companions are generated in CI,
+same as `frontend/Containerfile`). The backend is **not** deployed there, so Fetch /
+video detection / download will fail against the missing `/api/` and `/adonis-ws`
+endpoints — use Docker or local below for the full app.
+
 The app is split into two services, each with its own `Containerfile`, wired together by
 `compose.yml`:
 
@@ -157,7 +165,7 @@ backend/
   test/                  # node:test suite
   fixtures/               # test media (clip.mp4, hls/clip.m3u8)
   package.json            # ws + playwright
-.github/workflows/build-and-publish.yml  # CI: tests + GHCR build/publish for both images
+.github/workflows/build-and-publish.yml  # CI: tests + GHCR build/publish for both images + GitHub Pages publish (frontend only)
 data/                     # runtime scratch (temporary muxed downloads) — gitignored
 ```
 
