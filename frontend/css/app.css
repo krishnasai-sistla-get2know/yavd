@@ -341,15 +341,15 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 1.5rem 0; }
 .progress-wrap .progress-bar { height: 100%; }
 .progress-bar.indeterminate {
     width: 35% !important;
-    /* Calm glide back and forth across the track (bar stays visible; no
-       off-screen dashes, which read as frantic). Bump the ?v= on the
-       app.css <link> in index.html when changing this. */
-    animation: vf-indeterminate 6s ease-in-out infinite;
+    /* One-way slide across the track: enters from the left, exits at the
+       right, repeats at constant speed. Keep the inlined copies in
+       frontend/index.html and backend/index.html in sync (they are
+       regenerated from app.min.css at image build). */
+    animation: vf-slide 2.5s linear infinite !important;
 }
-@keyframes vf-indeterminate {
-    0%   { transform: translateX(-12%); }
-    50%  { transform: translateX(188%); }
-    100% { transform: translateX(-12%); }
+@keyframes vf-slide {
+    from { transform: translateX(-100%); }
+    to   { transform: translateX(290%); }
 }
 
 /* download page status / helpers */
