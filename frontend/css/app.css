@@ -344,7 +344,7 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 1.5rem 0; }
     /* Calm glide back and forth across the track (bar stays visible; no
        off-screen dashes, which read as frantic). Bump the ?v= on the
        app.css <link> in index.html when changing this. */
-    animation: vf-indeterminate 3.2s ease-in-out infinite;
+    animation: vf-indeterminate 6s ease-in-out infinite;
 }
 @keyframes vf-indeterminate {
     0%   { transform: translateX(-12%); }
