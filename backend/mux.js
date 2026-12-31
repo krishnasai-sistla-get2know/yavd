@@ -19,6 +19,8 @@
  */
 
 const { spawn, execFile } = require('child_process');
+const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const store = require('./lib/store');
@@ -97,8 +99,69 @@ function cleanReferer(video) {
   return r.replace(/[\r\n]+/g, '');
 }
 
+/**
+ * Resolve the exact byte size of a media URL with a 1-byte range GET, and
+ * whether it is a playlist (HLS/DASH manifest).
+ *
+ * Some CDNs reject ffmpeg's default open-ended "Range: bytes=0-" with 403 but
+ * answer bounded ranges; the size they report lets the mux request the whole
+ * file with a bounded range instead. Playlist URLs are flagged because their
+ * segment requests inherit the same headers — a bounded range sized to the
+ * playlist would truncate every segment.
+ *
+ * Best effort: resolves { size: 0, playlist: false } on any failure (error,
+ * non-206 response, timeout), so callers simply skip the range override and
+ * keep the open-ended request.
+ */
+function probeSize(url, referer, timeoutMs = 8000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (!settled) {
+        settled = true;
+        resolve(val);
+      }
+    };
+    const fail = () => finish({ size: 0, playlist: false });
+    let req;
+    try {
+      const mod = /^https:/i.test(url) ? https : http;
+      const headers = { 'user-agent': USER_AGENT, range: 'bytes=0-0' };
+      if (referer) headers.referer = referer;
+      req = mod.get(url, { headers }, (res) => {
+        let size = 0;
+        if (res.statusCode === 206) {
+          const m = /^bytes \d+-\d+\/(\d+)/i.exec(String(res.headers['content-range'] || ''));
+          if (m) size = Number(m[1]) || 0;
+        }
+        const playlist = /mpegurl|dash\+xml/i.test(String(res.headers['content-type'] || ''));
+        res.resume(); // drain the 1-byte body
+        finish({ size: playlist ? 0 : size, playlist });
+      });
+    } catch (_) {
+      fail();
+      return;
+    }
+    req.on('error', fail);
+    const t = setTimeout(() => {
+      try { req.destroy(); } catch (_) {}
+      fail();
+    }, timeoutMs);
+    if (t.unref) t.unref();
+  });
+}
+
+/**
+ * The bounded Range header line for a probed input, or '' when no override
+ * should be sent (unknown size, playlist, or a non-media response).
+ */
+function boundedRange(probe) {
+  if (!probe || probe.playlist || !(probe.size > 1)) return '';
+  return 'Range: bytes=0-' + (probe.size - 1);
+}
+
 /** Probe duration + audio codec of a source URL; best effort. */
-async function probeSource(url, referer, timeoutMs = 8000) {
+async function probeSource(url, referer, timeoutMs = 8000, extraHeader = '') {
   try {
     await urlSafety.assertPublicUrl(url);
   } catch (err) {
@@ -114,10 +177,15 @@ async function probeSource(url, referer, timeoutMs = 8000) {
     };
     let proc;
     try {
-      const args = ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams'];
-      if (referer) {
-        args.push('-user_agent', USER_AGENT, '-headers', 'Referer: ' + referer + '\r\n');
-      }
+      const args = ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams',
+        '-user_agent', USER_AGENT];
+      // Per-input options apply to the probe target only; send the browser UA
+      // always and the Referer / bounded Range when known (some CDNs 403
+      // requests without them or with an open-ended range).
+      const headers = [];
+      if (referer) headers.push('Referer: ' + referer);
+      if (extraHeader) headers.push(extraHeader);
+      if (headers.length) args.push('-headers', headers.join('\r\n') + '\r\n');
       args.push(url);
       proc = execFile(
         'ffprobe',
@@ -215,19 +283,38 @@ function runJob(job) {
     '-loglevel', 'error',
     '-progress', 'pipe:1',
     '-nostats',
-    '-user_agent', USER_AGENT,
   ];
-  // Referer-based hotlink protection: some CDNs 403 without a Referer from
-  // the host page. Per-input option — set it before every -i so it applies
-  // to both the video and the audio input.
-  const refArgs = job.referer ? ['-headers', 'Referer: ' + job.referer + '\r\n'] : [];
+  // Per-input network options: ffmpeg applies the options placed before an
+  // -i to that input only, so the UA, Referer and bounded Range must precede
+  // every -i. Two CDN behaviours are handled here:
+  //  - Hotlink protection: some media hosts 403 without a browser UA and/or a
+  //    Referer from the host page (job.referer).
+  //  - Open-range rejection: some CDNs 403 ffmpeg's default open-ended
+  //    "Range: bytes=0-"; when the 1-byte probe resolved an exact size for a
+  //    direct media file, request the whole file with a bounded range instead.
+  //    Playlist (HLS/DASH) inputs are excluded: their segment requests inherit
+  //    the same headers and would be truncated to the playlist's size.
+  const inputArgs = (url, probe) => {
+    const out = ['-user_agent', USER_AGENT];
+    const headers = [];
+    if (job.referer) headers.push('Referer: ' + job.referer);
+    const range = boundedRange(probe);
+    if (range) headers.push(range);
+    if (headers.length) out.push('-headers', headers.join('\r\n') + '\r\n');
+    out.push('-i', url);
+    return out;
+  };
   // Extractor videos arrive as a separate video-only + audio-only format
   // (no muxed format exists), so feed both inputs and take one stream
   // from each.
   if (job.audioUrl) {
-    args.push(...refArgs, '-i', job.sourceUrl, ...refArgs, '-i', job.audioUrl, '-map', '0:v:0', '-map', '1:a:0', '-shortest');
+    args.push(
+      ...inputArgs(job.sourceUrl, job.sourceProbe),
+      ...inputArgs(job.audioUrl, job.audioProbe),
+      '-map', '0:v:0', '-map', '1:a:0', '-shortest'
+    );
   } else {
-    args.push(...refArgs, '-i', job.sourceUrl);
+    args.push(...inputArgs(job.sourceUrl, job.sourceProbe));
   }
   args.push('-c', 'copy');
   // ADTS->ASC bitstream filter is only correct for AAC-in-ADTS sources
@@ -400,11 +487,24 @@ function start(uid, id, sourceUrl, video, emit) {
     error: '',
     emit: emit || null,
     needsBsf: /\.(m3u8|ts)(\?|#|$)/i.test(String(sourceUrl || '')),
+    // Exact byte sizes resolved by 1-byte range probes (see probeSize), so
+    // runJob can send bounded Range headers instead of ffmpeg's open-ended
+    // one, which some CDNs reject with 403.
+    sourceProbe: null,
+    audioProbe: null,
   };
   jobs.set(k, job);
 
   (async () => {
-    const probe = await probeSource(sourceUrl, job.referer);
+    // Resolve the exact input sizes first (parallel 1-byte range GETs), then
+    // probe duration/codec with the bounded range already in hand.
+    const [sourceProbe, audioProbe] = await Promise.all([
+      probeSize(sourceUrl, job.referer),
+      job.audioUrl ? probeSize(job.audioUrl, job.referer) : Promise.resolve(null),
+    ]);
+    job.sourceProbe = sourceProbe;
+    job.audioProbe = audioProbe;
+    const probe = await probeSource(sourceUrl, job.referer, undefined, boundedRange(sourceProbe));
     const cur = jobs.get(k);
     if (cur !== job) return; // replaced
     if (probe.blocked) { fail(job, 'Blocked source: ' + probe.blocked); return; }
