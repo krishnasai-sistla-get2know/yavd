@@ -152,12 +152,55 @@ function probeSize(url, referer, timeoutMs = 8000) {
 }
 
 /**
- * The bounded Range header line for a probed input, or '' when no override
- * should be sent (unknown size, playlist, or a non-media response).
+ * The bounded Range header line for a probed input, or '' when the default
+ * open-ended request should be used: unknown size, playlist (HLS/DASH), or
+ * the server accepted the open-ended range probe (some servers misbehave on
+ * an explicit range end even when they accept open ranges, so the override
+ * is only sent when the probe saw the open range rejected).
  */
-function boundedRange(probe) {
+function boundedRange(probe, openProbe) {
   if (!probe || probe.playlist || !(probe.size > 1)) return '';
+  if (!openProbe || openProbe.openOk) return '';
   return 'Range: bytes=0-' + (probe.size - 1);
+}
+
+/**
+ * Probe whether the server accepts an open-ended range request ("Range:
+ * bytes=0-") — the form ffmpeg sends by default. Only the response headers
+ * are read; the body is discarded. Resolves { openOk } on any outcome;
+ * openOk defaults to true on probe failure so callers keep the default
+ * (open-ended) request.
+ */
+function probeOpenRange(url, referer, timeoutMs = 8000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (!settled) {
+        settled = true;
+        resolve(val);
+      }
+    };
+    let req;
+    try {
+      const mod = /^https:/i.test(url) ? https : http;
+      const headers = { 'user-agent': USER_AGENT, range: 'bytes=0-' };
+      if (referer) headers.referer = referer;
+      req = mod.get(url, { headers }, (res) => {
+        const status = res.statusCode || 0;
+        res.destroy(); // headers are all we need
+        finish({ openOk: status === 200 || status === 206 });
+      });
+    } catch (_) {
+      finish({ openOk: true });
+      return;
+    }
+    req.on('error', () => finish({ openOk: true }));
+    const t = setTimeout(() => {
+      try { req.destroy(); } catch (_) {}
+      finish({ openOk: true });
+    }, timeoutMs);
+    if (t.unref) t.unref();
+  });
 }
 
 /** Probe duration + audio codec of a source URL; best effort. */
@@ -290,15 +333,16 @@ function runJob(job) {
   //  - Hotlink protection: some media hosts 403 without a browser UA and/or a
   //    Referer from the host page (job.referer).
   //  - Open-range rejection: some CDNs 403 ffmpeg's default open-ended
-  //    "Range: bytes=0-"; when the 1-byte probe resolved an exact size for a
-  //    direct media file, request the whole file with a bounded range instead.
-  //    Playlist (HLS/DASH) inputs are excluded: their segment requests inherit
-  //    the same headers and would be truncated to the playlist's size.
-  const inputArgs = (url, probe) => {
+  //    "Range: bytes=0-"; when the probe saw that rejection AND resolved an
+  //    exact size for a direct media file, request the whole file with a
+  //    bounded range instead. Playlist (HLS/DASH) inputs are excluded: their
+  //    segment requests inherit the same headers and would be truncated to
+  //    the playlist's size.
+  const inputArgs = (url, probe, openProbe) => {
     const out = ['-user_agent', USER_AGENT];
     const headers = [];
     if (job.referer) headers.push('Referer: ' + job.referer);
-    const range = boundedRange(probe);
+    const range = boundedRange(probe, openProbe);
     if (range) headers.push(range);
     if (headers.length) out.push('-headers', headers.join('\r\n') + '\r\n');
     out.push('-i', url);
@@ -309,12 +353,12 @@ function runJob(job) {
   // from each.
   if (job.audioUrl) {
     args.push(
-      ...inputArgs(job.sourceUrl, job.sourceProbe),
-      ...inputArgs(job.audioUrl, job.audioProbe),
+      ...inputArgs(job.sourceUrl, job.sourceProbe, job.sourceOpen),
+      ...inputArgs(job.audioUrl, job.audioProbe, job.audioOpen),
       '-map', '0:v:0', '-map', '1:a:0', '-shortest'
     );
   } else {
-    args.push(...inputArgs(job.sourceUrl, job.sourceProbe));
+    args.push(...inputArgs(job.sourceUrl, job.sourceProbe, job.sourceOpen));
   }
   args.push('-c', 'copy');
   // ADTS->ASC bitstream filter is only correct for AAC-in-ADTS sources
@@ -487,24 +531,31 @@ function start(uid, id, sourceUrl, video, emit) {
     error: '',
     emit: emit || null,
     needsBsf: /\.(m3u8|ts)(\?|#|$)/i.test(String(sourceUrl || '')),
-    // Exact byte sizes resolved by 1-byte range probes (see probeSize), so
-    // runJob can send bounded Range headers instead of ffmpeg's open-ended
-    // one, which some CDNs reject with 403.
+    // Range probes (see probeSize / probeOpenRange): exact byte sizes and
+    // whether the server accepts open-ended ranges, so runJob only sends a
+    // bounded Range override when the default open-ended one is rejected.
     sourceProbe: null,
     audioProbe: null,
+    sourceOpen: null,
+    audioOpen: null,
   };
   jobs.set(k, job);
 
   (async () => {
-    // Resolve the exact input sizes first (parallel 1-byte range GETs), then
-    // probe duration/codec with the bounded range already in hand.
-    const [sourceProbe, audioProbe] = await Promise.all([
+    // Probe range behaviour + exact sizes of both inputs first (parallel
+    // 1-byte / headers-only GETs), then probe duration/codec with the
+    // resulting range override already in hand.
+    const [sourceProbe, sourceOpen, audioProbe, audioOpen] = await Promise.all([
       probeSize(sourceUrl, job.referer),
+      probeOpenRange(sourceUrl, job.referer),
       job.audioUrl ? probeSize(job.audioUrl, job.referer) : Promise.resolve(null),
+      job.audioUrl ? probeOpenRange(job.audioUrl, job.referer) : Promise.resolve(null),
     ]);
     job.sourceProbe = sourceProbe;
     job.audioProbe = audioProbe;
-    const probe = await probeSource(sourceUrl, job.referer, undefined, boundedRange(sourceProbe));
+    job.sourceOpen = sourceOpen;
+    job.audioOpen = audioOpen;
+    const probe = await probeSource(sourceUrl, job.referer, undefined, boundedRange(sourceProbe, sourceOpen));
     const cur = jobs.get(k);
     if (cur !== job) return; // replaced
     if (probe.blocked) { fail(job, 'Blocked source: ' + probe.blocked); return; }

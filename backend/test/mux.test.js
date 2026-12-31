@@ -121,3 +121,52 @@ test('mux: hotlink CDN rejecting open ranges still muxes (UA + Referer + bounded
   assert.ok(probe.includes('codec_type=audio'), 'has audio stream');
   mux.markDelivered('cdnuid', 'cdnid');
 });
+
+test('mux: server accepting open ranges but truncating bounded-range bodies still muxes', { skip: !hasFfmpeg() }, async () => {
+  // Simulates a server that answers the open-ended range (ffmpeg's default)
+  // with the full body and the 1-byte size probe with a full Content-Range,
+  // but truncates the body of any request with an explicit bounded range end
+  // — ffmpeg/ffprobe choke on those ("moov atom not found"), so the mux must
+  // not send an explicit range end to such a server.
+  const mux = require('../mux');
+  const clip = path.join(__dirname, '..', 'fixtures', 'clip.mp4');
+  assert.ok(fs.existsSync(clip), 'fixture exists');
+  const server = http.createServer((req, res) => {
+    const st = fs.statSync(clip);
+    const range = String(req.headers.range || '');
+    if (range === 'bytes=0-0') {
+      // Size probe: full Content-Range so the exact size is known.
+      res.writeHead(206, {
+        'content-type': 'video/mp4', 'content-length': 1,
+        'content-range': 'bytes 0-0/' + st.size, 'accept-ranges': 'bytes',
+      });
+      return res.end('x');
+    }
+    const boundedEnd = /^bytes=0-(\d+)$/.exec(range);
+    if (boundedEnd) {
+      // Explicit bounded range end: announce the full length but close
+      // early with a truncated body.
+      res.writeHead(206, {
+        'content-type': 'video/mp4', 'content-length': st.size,
+        'content-range': 'bytes 0-' + boundedEnd[1] + '/' + st.size,
+        'accept-ranges': 'bytes',
+      });
+      return fs.createReadStream(clip, { end: Math.floor(st.size / 2) }).pipe(res);
+    }
+    // Open-ended range (or none): full body.
+    res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': st.size, 'accept-ranges': 'bytes' });
+    fs.createReadStream(clip).pipe(res);
+  });
+  await new Promise((r) => server.listen(0, r));
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const job = mux.start('truncuid', 'truncid', base + '/clip.mp4', { estimate_size: 1000 }, () => {});
+  const deadline = Date.now() + 60000;
+  while (job.state !== 'done' && job.state !== 'error' && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  server.close();
+  assert.equal(job.state, 'done', 'job error: ' + (job.error || ''));
+  assert.ok(fs.existsSync(job.outFile), 'output exists');
+  assert.ok(fs.statSync(job.outFile).size > 0);
+  mux.markDelivered('truncuid', 'truncid');
+});
