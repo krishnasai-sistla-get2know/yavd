@@ -10,7 +10,7 @@ const path = require('path');
 const HLS_MIME_RE = /application\/vnd\.apple\.mpegurl|x-mpegurl|i-audio\/mpegurl/i;
 const DASH_MIME_RE = /application\/dash\+xml/i;
 const VIDEO_MIME_RE = /^video\//i;
-// The host's videoplayback responses carry this non-standard type (the
+// The host's stream responses carry this non-standard type (the
 // < video> element itself uses a blob: URL, so only the response sniffer
 // can see it). Treated as a plain stream.
 const UMP_MIME_RE = /application\/vnd\.yt-ump/i;

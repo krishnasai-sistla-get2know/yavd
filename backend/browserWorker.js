@@ -183,16 +183,12 @@ class Session {
     } catch (_) {
       // Partial/failed loads still produce frames; don't abort the session.
     }
+    // Every page is offered to the extractor binary first: suppress generic
+    // DOM/response detection while extraction runs so it cannot race ahead
+    // of _scanExtractor and deliver a duplicate. Re-enabled (with a re-scan)
+    // if extraction delivers nothing.
+    this._suppressGeneric = true;
     await this._emitPageInfo();
-    // Extractor pages are handled by the extractor binary only: suppress generic
-    // DOM/response detection from the start so _scanDom cannot race
-    // ahead of _scanExtractor and deliver a duplicate.
-    try {
-      this._suppressGeneric = extractor.isExtractorUrl(this.page.url());
-    } catch (_) {
-      this._suppressGeneric = false;
-    }
-    this._scanDom();
     this._scanExtractor();
     this._startPump();
     this._tick(); // seed the first frame
@@ -239,11 +235,6 @@ class Session {
 
   async _onResponse(res) {
     if (this._suppressGeneric) return;
-    // Host videoplayback responses are handled by the extractor binary; ignore them
-    // even before the suppression flag is set (responses during goto).
-    try {
-      if (extractor.isExtractorUrl(this.page.url())) return;
-    } catch (_) {}
     const url = res.url();
     if (!url || !/^https?:/i.test(url)) return;
     let ct = '';
@@ -259,12 +250,6 @@ class Session {
 
   async _scanDom() {
     if (this.closed || !this.page || this._suppressGeneric) return;
-    // Extractor pages are handled by the extractor binary: the < video> src is a blob:
-    // URL (or a transient videoplayback URL) — never scan it, even on
-    // load/framenavigated callbacks that fire before the flag is set.
-    try {
-      if (extractor.isExtractorUrl(this.page.url())) return;
-    } catch (_) {}
     let items = [];
     try {
       items = await this.page.evaluate(() => {
@@ -293,12 +278,14 @@ class Session {
 
   // ---- Extractor (via the extractor binary) --------------------------------
   //
-  // The host's < video> src is a blob: URL and its videoplayback responses
-  // carry `application/vnd.yt-ump`, so neither DOM scan nor response
-  // sniffing sees a usable stream. The extractor binary resolves the page (single video,
-  // playlist or channel) into entries with a best video-only + best
-  // audio-only format; we deliver one video per entry. Generic detection
-  // is suppressed while extraction runs and re-enabled if it fails.
+  // The host's < video> src is a blob: URL and its media responses are not
+  // plain files (a non-standard content type, or `.m4s` fragments that look
+  // like HLS segments), so neither DOM scan nor response sniffing sees a
+  // usable stream. Every http(s) page is offered to the extractor binary,
+  // which resolves it (single video, playlist or channel) into entries with a
+  // best video-only + best audio-only format; we deliver one video per entry.
+  // Generic detection is suppressed while extraction runs and re-enabled
+  // (with a re-scan) if it fails.
 
   async _scanExtractor() {
     if (this.closed || !this.page) return;
@@ -308,7 +295,7 @@ class Session {
     } catch (_) {
       return;
     }
-    if (!extractor.isExtractorUrl(pageUrl)) return;
+    if (!/^https?:/i.test(pageUrl)) return;
     this._suppressGeneric = true;
     let delivered = 0;
     try {

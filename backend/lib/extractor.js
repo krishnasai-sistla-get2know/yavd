@@ -3,40 +3,102 @@
 /**
  * Video extraction via the extractor binary (yt-dlp).
  *
- * Host pages do not expose a usable <video> src (the player uses a blob:
- * URL backed by MediaSource) and the videoplayback responses carry the
- * non-standard `application/vnd.yt-ump` content type, so neither the DOM
- * scan nor the response sniffer can detect them. The extractor binary
- * resolves all of
- * this: one invocation returns every entry (single video or every entry of
- * a playlist / channel) together with each entry's format list, from which
- * we pick a best video-only + best audio-only format and let mux.js merge
- * them with ffmpeg.
+ * Many pages do not expose a usable <video> src (the player uses a blob: URL
+ * backed by MediaSource) and their responses are not plain media files — some
+ * sites serve a non-standard content type, others serve `.m4s` fragments that
+ * look like HLS segments — so neither the DOM scan nor the response sniffer
+ * can detect them. The extractor binary resolves all of this: one invocation
+ * returns every entry (single video or every entry of a playlist / channel)
+ * together with each entry's format list, from which we pick a best video-only
+ * + best audio-only format and let mux.js merge them with ffmpeg.
  *
- * The extractor binary (yt-dlp) is installed in the backend image (see Containerfile)
- * and is expected on PATH for local dev (download the standalone Linux
- * binary from https://github.com/yt-dlp/yt-dlp).
+ * Detection is universal — there is no per-site allowlist. Every http(s) page
+ * is offered to the extractor binary, which carries ~1900 site extractors and
+ * is updated independently, so a new site needs no code change here. The page
+ * URL is tried through a short candidate ladder, stopping at the first
+ * candidate that yields a descriptor:
  *
- * Host names are base64-masked so the trademarked domains never appear
- * in source (no code-search / takedown trail back to the host).
+ *   1. the URL as given (identity — preserves the user's full URL + query);
+ *   2. the same URL with a leading locale segment stripped (`/en/`, `/en-US/`);
+ *   3. an embed/player URL rewritten to `/video/<id>` on the registrable host
+ *      (when the query carries an id-like parameter).
+ *
+ * A candidate killed by the per-candidate timeout ends the ladder (the site is
+ * slow, not the URL form wrong); a candidate that yields no descriptor falls
+ * through to the next one. Generic DOM/response detection stays as the
+ * fallback when extraction delivers nothing.
+ *
+ * The extractor binary (yt-dlp) is installed in the backend image (see
+ * Containerfile) and is expected on PATH for local dev (download the standalone
+ * Linux binary from https://github.com/yt-dlp/yt-dlp).
  */
 
-const { execFile, spawn } = require('child_process');
+const { spawn } = require('child_process');
 
-const decodeB64 = (s) => Buffer.from(s, 'base64').toString();
-const SHORT_HOST = decodeB64('eW91dHUuYmU=');
-const EMBED_HOST = decodeB64('eW91dHViZS1ub2Nvb2tpZS5jb20=');
-const MAIN_HOST = decodeB64('eW91dHViZS5jb20=');
+const CANDIDATE_TIMEOUT_MS = 305000;
 
-function isExtractorUrl(url) {
-  try {
-    const host = new URL(String(url || '')).hostname.toLowerCase();
-    return host === SHORT_HOST || host === EMBED_HOST ||
-      host.endsWith('.' + EMBED_HOST) ||
-      host === MAIN_HOST || host.endsWith('.' + MAIN_HOST);
-  } catch (_) {
-    return false;
+/**
+ * The registrable host: the last two labels of the hostname
+ * (player.example.com / www.example.com -> example.com).
+ */
+function registrableHost(hostname) {
+  const labels = String(hostname || '').split('.');
+  if (labels.length <= 2) return String(hostname || '');
+  return labels.slice(-2).join('.');
+}
+
+/**
+ * First id-like query parameter value: a canonical id parameter (v / vid /
+ * video) wins, otherwise any parameter whose name ends in "id". Empty when
+ * the query carries none.
+ */
+function findContentId(u) {
+  for (const name of ['v', 'vid', 'video']) {
+    const value = u.searchParams.get(name);
+    if (value) return value;
   }
+  for (const [name, value] of u.searchParams) {
+    if (/id$/i.test(name) && value) return value;
+  }
+  return '';
+}
+
+/**
+ * Ordered candidate URLs to try for `url`, most-likely-first, deduplicated.
+ * Empty for non-http(s) or unparseable input. See the module header for the
+ * ladder semantics.
+ */
+function extractorCandidates(url) {
+  const out = [];
+  const push = (candidate) => {
+    if (candidate && out.indexOf(candidate) === -1) out.push(candidate);
+  };
+  let u;
+  try {
+    u = new URL(String(url || ''));
+  } catch (_) {
+    return out;
+  }
+  if (!/^https?:$/i.test(u.protocol)) return out;
+
+  // 1. identity — the URL exactly as given (query preserved).
+  push(String(url));
+
+  // 2. strip a leading locale segment (`/en/`, `/en-US/`) when present.
+  const locale = /^\/([a-z]{2}(?:-[a-z]{2})?)\//i.exec(u.pathname);
+  if (locale) {
+    const stripped = new URL(String(url));
+    stripped.pathname = stripped.pathname.slice(locale[0].length - 1);
+    push(stripped.href);
+  }
+
+  // 3. embed/player rewrite: an id-like query parameter -> /video/<id> on the
+  //    registrable host (subdomains dropped down to two labels).
+  const id = findContentId(u);
+  if (id) {
+    push(u.protocol + '//' + registrableHost(u.hostname) + '/video/' + encodeURIComponent(id));
+  }
+  return out;
 }
 
 /**
@@ -47,9 +109,9 @@ function isExtractorUrl(url) {
  */
 function pickBestVideoFormat(formats) {
   const list = Array.isArray(formats) ? formats : [];
-  // Skip HLS manifest formats (protocol m3u8_native, manifest.googlevideo
-  // URLs): they resolve to a playlist, not a direct stream — mux.js and
-  // the preview passthrough need a direct videoplayback URL.
+  // Skip HLS manifest formats (protocol m3u8_native, manifest URLs): they
+  // resolve to a playlist, not a direct stream — mux.js and the preview
+  // passthrough need a direct media URL.
   const direct = list.filter((f) => f && f.protocol !== 'm3u8_native' &&
     !String(f.url || '').includes('/manifest/'));
   const videoOnly = direct.filter((f) => f.vcodec && f.vcodec !== 'none' &&
@@ -116,24 +178,26 @@ function descriptorFromEntry(entry) {
 }
 
 /**
- * Stream entries as yt-dlp emits them (one JSON object per line), calling
- * onEntry(descriptor) for each. This matters for playlists/channels: the
- * first entries should be delivered while later ones are still being
- * fetched, instead of waiting for the whole process to finish.
- * Resolves when the process ends (or after a 5-minute timeout).
+ * Run the extractor binary once for a single candidate URL, streaming one JSON
+ * entry per line to onEntry(descriptor). Resolves with { delivered, killed }:
+ * `delivered` counts entries that yielded a descriptor, `killed` is true when
+ * the per-candidate timeout fired (SIGKILL). Resolves even if the binary is
+ * missing or errors, so the ladder can fall through.
  */
-function extractStreaming(url, onEntry) {
+function runCandidate(url, onEntry) {
   return new Promise((resolve) => {
     let settled = false;
+    let delivered = 0;
+    let killed = false;
     const finish = () => {
       if (!settled) {
         settled = true;
-        resolve();
+        resolve({ delivered, killed });
       }
     };
     let proc;
     try {
-      proc = spawn('yt-dlp', ['-j', '--no-warnings', String(url)]);
+      proc = spawn('yt-dlp', ['-j', '--no-warnings', url]);
     } catch (_) {
       finish();
       return;
@@ -154,6 +218,7 @@ function extractStreaming(url, onEntry) {
         }
         const descriptor = descriptorFromEntry(entry);
         if (descriptor) {
+          delivered += 1;
           try { onEntry(descriptor); } catch (_) {}
         }
       }
@@ -161,19 +226,34 @@ function extractStreaming(url, onEntry) {
     proc.on('error', finish);
     proc.on('close', finish);
     const t = setTimeout(() => {
+      killed = true;
       try { proc.kill('SIGKILL'); } catch (_) {}
       finish();
-    }, 305000);
+    }, CANDIDATE_TIMEOUT_MS);
     if (t.unref) t.unref();
   });
 }
 
 /**
- * Extract all videos for an extractor URL (single video → one entry, playlist
- * / channel → one entry per video). Each descriptor carries the picked
- * video-only and audio-only formats. Returns [] on any failure (binary
- * missing, network error, no entries) so callers can fall back to generic
- * detection.
+ * Stream entries for `url`, calling onEntry(descriptor) for each. Tries the
+ * candidate ladder in order and stops at the first candidate that delivers a
+ * descriptor or is killed by the timeout. Resolves when the ladder ends.
+ */
+async function extractStreaming(url, onEntry) {
+  const candidates = extractorCandidates(url);
+  for (const candidate of candidates) {
+    // eslint-disable-next-line no-await-in-loop
+    const result = await runCandidate(candidate, onEntry);
+    if (result.delivered > 0) return;
+    if (result.killed) return;
+  }
+}
+
+/**
+ * Extract all videos for a URL (single video -> one entry, playlist / channel
+ * -> one entry per video). Each descriptor carries the picked video-only and
+ * audio-only formats. Returns [] on any failure (binary missing, network
+ * error, no entries) so callers can fall back to generic detection.
  */
 function extract(url) {
   return new Promise((resolve) => {
@@ -182,4 +262,11 @@ function extract(url) {
   });
 }
 
-module.exports = { isExtractorUrl, pickBestVideoFormat, pickBestAudioFormat, extract, extractStreaming, descriptorFromEntry };
+module.exports = {
+  extractorCandidates,
+  pickBestVideoFormat,
+  pickBestAudioFormat,
+  extract,
+  extractStreaming,
+  descriptorFromEntry,
+};

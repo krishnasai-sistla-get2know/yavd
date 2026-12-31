@@ -13,7 +13,7 @@ test('classifyMedia: HLS / DASH / stream / null', () => {
   assert.equal(detect.classifyMedia('https://x.test/page', 'text/html'), null);
 });
 
-test('classifyMedia: Host videoplayback (vnd.yt-ump) is a stream', () => {
+test('classifyMedia: Host stream response (vnd.yt-ump) is a stream', () => {
   // Base64-masked URL (decoded at runtime): no itag / video id in source,
   // so no copyrighted-video trail in the fixture.
   const url = Buffer.from('aHR0cHM6Ly9ycjEtLS1zbi1hYmMuZ29vZ2xldmlkZW8uY29tL3ZpZGVvcGxheWJhY2s/aXRhZz0xMzc=', 'base64').toString();

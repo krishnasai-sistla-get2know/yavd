@@ -86,7 +86,7 @@ function tail(str, n) {
 
 /**
  * Some CDNs reject requests without a matching Referer (hotlink protection —
- * cdnNN hosts 403 without a Referer from the .com site). The worker records 
+ * media hosts 403 without a Referer from the host page). The worker records 
  * the host page URL as `video.referer`; when present it is sent to 
  * ffmpeg/ffprobe as the Referer header.
  */

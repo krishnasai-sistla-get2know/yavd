@@ -31,10 +31,10 @@ The app is split into two services, each with its own `Containerfile`, wired tog
   (server captures frames over a WebSocket and paints them to a canvas; you can click and
   type into the rendered page).
 - **Detect videos** on the page (direct MP4/stream sources and HLS playlists), with size,
-  duration, and thumbnail estimates. **Host pages** (watch, short, embeds,
+  duration, and thumbnail estimates. **Host pages** (watch pages, embeds,
   playlists, channels) are resolved by the extractor binary (`yt-dlp`) — the player uses a `blob:` `< video>` src
-  and `application/vnd.yt-ump` responses that DOM/response sniffing can't see — and each
-  entry is delivered with its best video-only + best audio-only format, muxed by ffmpeg.
+  and non-media responses (a non-standard content type / `.m4s` segments) that DOM/response sniffing
+  can't see — and each entry is delivered with its best video-only + best audio-only format, muxed by ffmpeg.
 - **Preview** a detected video (Range-capable passthrough).
 - **Download** a detected video: the server muxes/copies it with `ffmpeg` and streams the
   result back as an attachment, with a live progress bar.
