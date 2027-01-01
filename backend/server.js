@@ -7,19 +7,22 @@
  * backend contract the frontend expects (js/disk.js):
  *
  *   GET  /api/assign-worker          -> plain-text worker origin
- *   GET  /api/video/<uid>/<id>       -> {status:"ok",data:{video}}
- *   POST /api/stat/<uid>/<action>    -> {status:"ok"}
- *   GET  /api/storage                -> {status:"ok",data:{used_bytes,limit_bytes,used_percent,available_bytes}}
- *   GET  /api/folders                -> {status:"ok",data:[]}
- *   GET  /api/me                     -> {status:"ok",data:{user}}
+ *   GET|POST /api/session            -> create a session: {uid, token} + HttpOnly cookie
+ *   GET  /api/video/<uid>/<id>       -> {status:"ok",data:{video}}          [session]
+ *   POST /api/stat/<uid>/<action>    -> {status:"ok"}                        [session]
+ *   GET  /api/storage                -> {status:"ok",data:{used_bytes,...}}  [session]
+ *   GET  /api/folders                -> {status:"ok",data:[]}                [session]
+ *   GET  /api/me                     -> {status:"ok",data:{user}}            [session]
  *   POST /api/error-report           -> {status:"ok"}
- *   GET  /api/video-stream/<uid>/<id>-> passthrough media / HLS hint page
- *   GET  /api/mux-proxy/<uid>/<id>   -> start ffmpeg job
- *   GET  /api/mux-stream/<uid>/<id>  -> download the muxed file
+ *   GET  /api/video-stream/<uid>/<id]-> passthrough media / HLS hint page    [session]
+ *   GET  /api/mux-proxy/<uid>/<id>   -> start ffmpeg job                     [session]
+ *   GET  /api/mux-stream/<uid>/<id>  -> download the muxed file              [session]
  *   GET  /download-hls, /download-mp4-> download progress page
- *   WS   /adonis-ws                  -> adonis-websocket packet protocol
+ *   WS   /adonis-ws                  -> adonis-websocket packet protocol     [session]
  *
  * Single port => same origin for static, API and WS (no CORS, no ?worker= pin).
+ * [session] = a server-issued session (cookie / X-Session-Token / ?token=) whose
+ * uid must match the uid in the path — see lib/auth.js.
  */
 
 const http = require('http');
@@ -33,6 +36,9 @@ const browserWorker = require('./browserWorker');
 const mux = require('./mux');
 const auth = require('./lib/auth');
 const urlSafety = require('./lib/urlSafety');
+const httpSafe = require('./lib/httpSafe');
+const egressProxy = require('./lib/egressProxy');
+const storage = require('./lib/storage');
 const logger = require('./lib/logger');
 const { serveStatic } = require('./lib/static');
 const wsServer = require('./lib/wsServer');
@@ -57,13 +63,25 @@ function rateAllowed(ip, limit) {
   return true;
 }
 
-// Optional session-token check: when an X-Session-Token header is
-// present it must verify for this uid; absence keeps the legacy
-// bare-UID flow working.
-function tokenOk(req, uid) {
-  const t = req.headers['x-session-token'];
-  if (!t) return true;
-  return auth.verifyToken(uid, t);
+/**
+ * Authorization: every video / mux / stream / storage operation belongs to a
+ * server-issued session. `authorize(req, uid)` requires a valid session whose
+ * uid matches the uid in the path, so a guessed uid cannot read another
+ * session's videos. Returns null when allowed, or the JSON error payload.
+ */
+function requireSession(req, uid) {
+  if (!auth.authorize(req, uid)) {
+    return { code: 401, body: { status: 'error', message: 'Sign in required' } };
+  }
+  return null;
+}
+
+/** Any valid session (no uid binding) — for session-scoped, uid-less endpoints. */
+function requireAnySession(req) {
+  if (!auth.sessionFromRequest(req)) {
+    return { code: 401, body: { status: 'error', message: 'Sign in required' } };
+  }
+  return null;
 }
 
 
@@ -123,32 +141,9 @@ function readBody(req, limit) {
   });
 }
 
-// storage usage (cached directory scan)
-let storageCache = { at: 0, bytes: 0 };
+// storage usage (cached directory scan — see lib/storage.js)
 function storageUsed() {
-  const now = Date.now();
-  if (now - storageCache.at < 5000) return storageCache.bytes;
-  let total = 0;
-  const walk = (dir) => {
-    let entries;
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch (_) {
-      return;
-    }
-    for (const e of entries) {
-      const p = path.join(dir, e.name);
-      if (e.isDirectory()) walk(p);
-      else if (e.isFile()) {
-        try {
-          total += fs.statSync(p).size;
-        } catch (_) {}
-      }
-    }
-  };
-  walk(mux.DOWNLOADS_DIR);
-  storageCache = { at: now, bytes: total };
-  return total;
+  return storage.usedBytes();
 }
 
 // ---- media passthrough (preview) ------------------------------------------------
@@ -179,11 +174,6 @@ async function handleVideoStream(req, res, uid, id) {
 
   const target = video.url;
   if (!target) return sendJson(res, 404, { status: 'error', message: 'No source URL' });
-  try {
-    await urlSafety.assertPublicUrl(target);
-  } catch (_) {
-    return sendJson(res, 400, { status: 'error', message: 'Blocked source URL' });
-  }
 
   const headers = { 'user-agent': USER_AGENT, accept: '*/*' };
   // Referer-based hotlink protection: many CDNs 403 direct media requests
@@ -192,46 +182,68 @@ async function handleVideoStream(req, res, uid, id) {
     headers.referer = video.referer.replace(/[\r\n]+/g, '');
   }
   if (req.headers.range) headers.range = String(req.headers.range);
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 20000);
+
+  // lib/httpSafe validates the URL and EVERY redirect hop, pins the connection
+  // to a validated address and caps the response body (config.maxStreamBytes).
   let upstream;
   try {
-    upstream = await fetch(target, { headers, redirect: 'follow', signal: ctrl.signal });
+    upstream = await httpSafe.safeRequest(target, {
+      headers,
+      timeoutMs: 20000,
+      maxRedirects: 5,
+      maxBytes: config.maxStreamBytes,
+    });
   } catch (err) {
-    clearTimeout(timer);
-    return sendJson(res, 502, { status: 'error', message: 'Upstream fetch failed' });
+    const blocked = err && /blocked|private/i.test(String(err && err.message));
+    return sendJson(res, blocked ? 400 : 502, {
+      status: 'error',
+      message: blocked ? 'Blocked source URL' : 'Upstream fetch failed',
+    });
   }
-  clearTimeout(timer);
 
   const outHeaders = {};
   for (const name of [
     'content-type', 'content-length', 'content-range', 'accept-ranges',
     'cache-control', 'expires', 'etag', 'last-modified', 'content-disposition',
   ]) {
-    const v = upstream.headers.get(name);
-    if (v) outHeaders[name] = v;
+    const v = upstream.headers[name];
+    if (v) outHeaders[name] = String(v);
   }
   res.writeHead(upstream.status, outHeaders);
-  if (req.method === 'HEAD') return res.end();
+  if (req.method === 'HEAD') {
+    httpSafe.discard(upstream.stream);
+    return res.end();
+  }
 
   try {
-    const reader = upstream.body.getReader();
-    res.on('close', () => {
-      try {
-        reader.cancel();
-      } catch (_) {}
-    });
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value && value.length) {
-        if (!res.write(Buffer.from(value))) await once(res, 'drain');
+    let seen = 0;
+    for await (const chunk of upstream.stream) {
+      if (chunk && chunk.length) {
+        seen += chunk.length;
+        if (seen > config.maxStreamBytes) {
+          // Response exceeds the configured passthrough cap: drop both sides
+          // (headers are already out, so destroying is the only option).
+          httpSafe.discard(upstream.stream);
+          res.destroy();
+          return;
+        }
+        if (!res.write(Buffer.from(chunk))) {
+          // Wait for drain — but bail out if the client disconnects first,
+          // otherwise once(res,'drain') would never resolve.
+          const outcome = await Promise.race([once(res, 'drain'), once(res, 'close')]);
+          if (outcome[0] === 'close') {
+            httpSafe.discard(upstream.stream);
+            return;
+          }
+        }
       }
     }
     res.end();
   } catch (err) {
+    httpSafe.discard(upstream.stream);
     res.destroy();
   }
+  res.on('close', () => httpSafe.discard(upstream.stream));
 }
 
 // ---- muxed file download (Range-aware) ------------------------------------------
@@ -329,6 +341,16 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
+    // --- session bootstrap (server-issued uid + HttpOnly cookie) ---
+    // There is deliberately no endpoint that issues a token for an arbitrary
+    // uid: a session is created here with a cryptographically random uid.
+    if (pathname === '/api/session' && (method === 'GET' || method === 'POST')) {
+      const session = auth.createSession();
+      if (!session) return sendJson(res, 500, { status: 'error', message: 'Session unavailable' });
+      auth.setSessionCookie(res, session.token);
+      return sendJson(res, 200, { status: 'ok', data: session });
+    }
+
     // --- assign-worker ---
     if (pathname === '/api/assign-worker' && (method === 'GET' || method === 'HEAD')) {
       return sendText(res, 200, ORIGIN);
@@ -336,7 +358,8 @@ const server = http.createServer(async (req, res) => {
 
     // --- video lookup ---
     if ((m = pathname.match(/^\/api\/video\/([^/]+)\/([^/]+)$/)) && method === 'GET') {
-      if (!tokenOk(req, m[1])) return sendJson(res, 403, { status: 'error', message: 'Invalid session token' });
+      const denied = requireSession(req, m[1]);
+      if (denied) return sendJson(res, denied.code, denied.body);
       const video = store.get(m[1], m[2]);
       if (!video) return sendJson(res, 404, { status: 'error', message: 'Video not found' });
       return sendJson(res, 200, { status: 'ok', data: { video } });
@@ -344,11 +367,9 @@ const server = http.createServer(async (req, res) => {
 
     // --- stats ---
     if ((m = pathname.match(/^\/api\/stat\/([^/]+)\/([^/]+)$/)) && method === 'POST') {
-      const body = await readBody(req, 65536);
-      let parsed = null;
-      try {
-        parsed = JSON.parse(body.toString('utf8'));
-      } catch (_) {}
+      const denied = requireSession(req, m[1]);
+      if (denied) return sendJson(res, denied.code, denied.body);
+      const body = await readBody(req, config.maxBodyBytes);
       // Never log user-supplied URLs/websites (no-persistence). Count only.
       logger.info('stat', { action: m[2] });
       return sendJson(res, 200, { status: 'ok' });
@@ -356,6 +377,8 @@ const server = http.createServer(async (req, res) => {
 
     // --- storage ---
     if (pathname === '/api/storage' && method === 'GET') {
+      const denied = requireAnySession(req);
+      if (denied) return sendJson(res, denied.code, denied.body);
       const used = storageUsed();
       const pct = Math.round((used / STORAGE_LIMIT_BYTES) * 10000) / 100;
       return sendJson(res, 200, {
@@ -364,36 +387,42 @@ const server = http.createServer(async (req, res) => {
           used_bytes: used,
           limit_bytes: STORAGE_LIMIT_BYTES,
           used_percent: pct,
-          available_bytes: STORAGE_LIMIT_BYTES - used,
+          available_bytes: Math.max(0, STORAGE_LIMIT_BYTES - used),
         },
       });
     }
 
     // --- folders / me / error-report ---
     if (pathname === '/api/folders' && method === 'GET') {
+      const denied = requireAnySession(req);
+      if (denied) return sendJson(res, denied.code, denied.body);
       return sendJson(res, 200, { status: 'ok', data: [] });
     }
     if (pathname === '/api/me' && method === 'GET') {
+      const session = auth.sessionFromRequest(req);
+      if (!session) return sendJson(res, 401, { status: 'error', message: 'Sign in required' });
       return sendJson(res, 200, {
         status: 'ok',
         data: {
           user: {
-            uid: 'local',
+            uid: session.uid,
             email: 'local@localhost',
             name: 'Local User',
             plan: 'local',
-            created_at: '2026-01-01T00:00:00Z',
+            created_at: new Date(STARTED_AT).toISOString(),
           },
         },
       });
     }
     if (pathname === '/api/error-report' && method === 'POST') {
-      await readBody(req, 65536);
+      await readBody(req, config.maxBodyBytes);
       return sendJson(res, 200, { status: 'ok' });
     }
 
     // --- media passthrough (preview iframe) ---
     if ((m = pathname.match(/^\/api\/video-stream\/([^/]+)\/([^/]+)$/)) && (method === 'GET' || method === 'HEAD')) {
+      const denied = requireSession(req, m[1]);
+      if (denied) return sendJson(res, denied.code, denied.body);
       return handleVideoStream(req, res, m[1], m[2]);
     }
 
@@ -401,9 +430,10 @@ const server = http.createServer(async (req, res) => {
     if ((m = pathname.match(/^\/api\/mux-proxy\/([^/]+)\/([^/]+)$/)) && (method === 'GET' || method === 'POST')) {
       const uid = m[1];
       const id = m[2];
+      const denied = requireSession(req, uid);
+      if (denied) return sendJson(res, denied.code, denied.body);
       const video = store.get(uid, id);
       if (!video) return sendJson(res, 404, { status: 'error', message: 'Video not found' });
-      if (!tokenOk(req, uid)) return sendJson(res, 403, { status: 'error', message: 'Invalid session token' });
       const sourceUrl = u.searchParams.get('source_url') || video.url;
       if (!sourceUrl) return sendJson(res, 400, { status: 'error', message: 'No source URL' });
       if (!urlSafety.isPublicUrl(sourceUrl)) {
@@ -419,6 +449,8 @@ const server = http.createServer(async (req, res) => {
     if ((m = pathname.match(/^\/api\/mux-stream\/([^/]+)\/([^/]+)$/)) && (method === 'GET' || method === 'HEAD')) {
       const uid = m[1];
       const id = m[2];
+      const denied = requireSession(req, uid);
+      if (denied) return sendJson(res, denied.code, denied.body);
       const file = mux.getOutFile(uid, id);
       if (!file) return sendJson(res, 404, { status: 'error', message: 'Download not ready' });
       const video = store.get(uid, id);
@@ -459,14 +491,6 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // --- session token (optional auth for future clients) ---
-    if (pathname === '/api/session-token' && method === 'GET') {
-      const uid = u.searchParams.get('uid') || '';
-      const token = auth.issueToken(uid);
-      if (!token) return sendJson(res, 400, { status: 'error', message: 'Invalid uid' });
-      return sendJson(res, 200, { status: 'ok', data: { uid, token, expires_in: 1800 } });
-    }
-
     // --- download pages ---
     if (pathname === '/download-hls' || pathname === '/download-mp4') {
       if (method !== 'GET' && method !== 'HEAD') return sendJson(res, 405, { status: 'error' });
@@ -502,8 +526,12 @@ store.purge();
 mux.purge();
 mux.startSweep();
 
-server.listen(PORT, () => {
-  logger.info('listening', { origin: ORIGIN, static_root: ROOT, port: PORT });
+// Connection-time SSRF filter for ffmpeg / ffprobe / yt-dlp / Chromium
+// (lib/egressProxy.js). Started eagerly so the first job does not pay for it.
+egressProxy.start().catch(() => {});
+
+server.listen(PORT, config.BIND_HOST, () => {
+  logger.info('listening', { origin: ORIGIN, static_root: ROOT, port: PORT, bind: config.BIND_HOST });
 });
 
 // graceful shutdown
@@ -513,6 +541,7 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     browserWorker
       .shutdown()
       .catch(() => {})
+      .then(() => egressProxy.stop().catch(() => {}))
       .then(() => {
         server.close(() => process.exit(0));
         setTimeout(() => process.exit(0), 1500).unref();

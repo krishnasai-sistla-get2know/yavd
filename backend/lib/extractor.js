@@ -34,6 +34,9 @@
  */
 
 const { spawn } = require('child_process');
+const config = require('./config');
+const urlSafety = require('./urlSafety');
+const egressProxy = require('./egressProxy');
 
 const CANDIDATE_TIMEOUT_MS = 305000;
 
@@ -183,6 +186,10 @@ function descriptorFromEntry(entry) {
  * `delivered` counts entries that yielded a descriptor, `killed` is true when
  * the per-candidate timeout fired (SIGKILL). Resolves even if the binary is
  * missing or errors, so the ladder can fall through.
+ *
+ * The candidate is SSRF-checked before the binary runs, and the binary is told
+ * to use the connection-time egress proxy (lib/egressProxy.js) so its own
+ * requests cannot reach a private address either.
  */
 function runCandidate(url, onEntry) {
   return new Promise((resolve) => {
@@ -195,42 +202,57 @@ function runCandidate(url, onEntry) {
         resolve({ delivered, killed });
       }
     };
-    let proc;
-    try {
-      proc = spawn('yt-dlp', ['-j', '--no-warnings', url]);
-    } catch (_) {
-      finish();
-      return;
-    }
-    let buffer = '';
-    proc.stdout.on('data', (chunk) => {
-      buffer += chunk;
-      let idx;
-      while ((idx = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, idx).trim();
-        buffer = buffer.slice(idx + 1);
-        if (!line) continue;
-        let entry;
-        try {
-          entry = JSON.parse(line);
-        } catch (_) {
-          continue;
-        }
-        const descriptor = descriptorFromEntry(entry);
-        if (descriptor) {
-          delivered += 1;
-          try { onEntry(descriptor); } catch (_) {}
-        }
+    (async () => {
+      try {
+        await urlSafety.assertPublicUrl(url);
+      } catch (_) {
+        finish(); // blocked target — never hand it to the binary
+        return;
       }
-    });
-    proc.on('error', finish);
-    proc.on('close', finish);
-    const t = setTimeout(() => {
-      killed = true;
-      try { proc.kill('SIGKILL'); } catch (_) {}
-      finish();
-    }, CANDIDATE_TIMEOUT_MS);
-    if (t.unref) t.unref();
+      let proc;
+      try {
+        const proxyUrl = await egressProxy.start().catch(() => null);
+        const env = Object.assign({}, process.env);
+        if (proxyUrl) {
+          env.HTTP_PROXY = proxyUrl;
+          env.HTTPS_PROXY = proxyUrl;
+          env.ALL_PROXY = proxyUrl;
+        }
+        proc = spawn('yt-dlp', ['--no-config', '--no-warnings', '-j', url], { env });
+      } catch (_) {
+        finish();
+        return;
+      }
+      let buffer = '';
+      proc.stdout.on('data', (chunk) => {
+        buffer += chunk;
+        let idx;
+        while ((idx = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, idx).trim();
+          buffer = buffer.slice(idx + 1);
+          if (!line) continue;
+          let entry;
+          try {
+            entry = JSON.parse(line);
+          } catch (_) {
+            continue;
+          }
+          const descriptor = descriptorFromEntry(entry);
+          if (descriptor) {
+            delivered += 1;
+            try { onEntry(descriptor); } catch (_) {}
+          }
+        }
+      });
+      proc.on('error', finish);
+      proc.on('close', finish);
+      const t = setTimeout(() => {
+        killed = true;
+        try { proc.kill('SIGKILL'); } catch (_) {}
+        finish();
+      }, CANDIDATE_TIMEOUT_MS);
+      if (t.unref) t.unref();
+    })();
   });
 }
 
@@ -238,12 +260,19 @@ function runCandidate(url, onEntry) {
  * Stream entries for `url`, calling onEntry(descriptor) for each. Tries the
  * candidate ladder in order and stops at the first candidate that delivers a
  * descriptor or is killed by the timeout. Resolves when the ladder ends.
+ * At most config.maxExtractorEntries descriptors are delivered per call.
  */
 async function extractStreaming(url, onEntry) {
   const candidates = extractorCandidates(url);
+  let total = 0;
   for (const candidate of candidates) {
+    if (total >= config.maxExtractorEntries) return;
     // eslint-disable-next-line no-await-in-loop
-    const result = await runCandidate(candidate, onEntry);
+    const result = await runCandidate(candidate, (descriptor) => {
+      if (total >= config.maxExtractorEntries) return;
+      total += 1;
+      onEntry(descriptor);
+    });
     if (result.delivered > 0) return;
     if (result.killed) return;
   }

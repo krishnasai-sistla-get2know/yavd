@@ -1,7 +1,9 @@
 'use strict';
 // Fixture mux test: serve backend/fixtures/clip.mp4 over a local HTTP
 // server and mux it with ffmpeg. Requires ffmpeg + ALLOW_PRIVATE_URLS=1
-// (local fixture only). Skips when ffmpeg is unavailable.
+// (local fixture only). These are required integration tests: they FAIL
+// (not skip) when ffmpeg/ffprobe are missing, so CI cannot silently pass
+// without them (CI installs ffmpeg; local dev needs it on PATH).
 process.env.ALLOW_PRIVATE_URLS = '1';
 const { test } = require('node:test');
 const assert = require('node:assert');
@@ -14,7 +16,13 @@ function hasFfmpeg() {
   try { execSync('ffmpeg -version', { stdio: 'ignore' }); return true; } catch (_) { return false; }
 }
 
-test('mux fixture clip.mp4 end-to-end', { skip: !hasFfmpeg() }, async () => {
+// Required integration test: fail loudly when the dependency is missing.
+function requireFfmpeg() {
+  assert.ok(hasFfmpeg(), 'ffmpeg/ffprobe must be installed — the mux integration tests are required, not optional');
+}
+
+test('mux fixture clip.mp4 end-to-end', async () => {
+  requireFfmpeg();
   const mux = require('../mux');
   const clip = path.join(__dirname, '..', 'fixtures', 'clip.mp4');
   assert.ok(fs.existsSync(clip), 'fixture exists');
@@ -37,7 +45,8 @@ test('mux fixture clip.mp4 end-to-end', { skip: !hasFfmpeg() }, async () => {
   assert.equal(fs.existsSync(job.outFile), false, 'delivered file is deleted');
 });
 
-test('mux video-only + audio-only inputs (host) merges into one mp4', { skip: !hasFfmpeg() }, async () => {
+test('mux video-only + audio-only inputs (host) merges into one mp4', async () => {
+  requireFfmpeg();
   const mux = require('../mux');
   const clip = path.join(__dirname, '..', 'fixtures', 'clip.mp4');
   // Serve the same clip at two paths: the video input takes stream 0
@@ -68,7 +77,8 @@ test('mux video-only + audio-only inputs (host) merges into one mp4', { skip: !h
   mux.markDelivered('exuid', 'exid');
 });
 
-test('mux: hotlink CDN rejecting open ranges still muxes (UA + Referer + bounded Range)', { skip: !hasFfmpeg() }, async () => {
+test('mux: hotlink CDN rejecting open ranges still muxes (UA + Referer + bounded Range)', async () => {
+  requireFfmpeg();
   // Simulated hotlink CDN: requests without a browser UA or the page Referer
   // get 403; open-ended ranges get 403; bounded ranges get 206 with
   // Content-Range. Without per-input UA + bounded Range headers (ffmpeg's
@@ -122,7 +132,8 @@ test('mux: hotlink CDN rejecting open ranges still muxes (UA + Referer + bounded
   mux.markDelivered('cdnuid', 'cdnid');
 });
 
-test('mux: server accepting open ranges but truncating bounded-range bodies still muxes', { skip: !hasFfmpeg() }, async () => {
+test('mux: server accepting open ranges but truncating bounded-range bodies still muxes', async () => {
+  requireFfmpeg();
   // Simulates a server that answers the open-ended range (ffmpeg's default)
   // with the full body and the 1-byte size probe with a full Content-Range,
   // but truncates the body of any request with an explicit bounded range end

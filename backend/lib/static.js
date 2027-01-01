@@ -87,17 +87,27 @@ function serveStatic(req, res, pathname) {
   statWithMinSourceFallback(filePath, (err, resolved, st) => {
     if (err || !st || !st.isFile()) return sendJson(res, 404, { status: 'error', message: 'Not found' });
     const ext = path.extname(resolved).toLowerCase();
-    // Immutable assets get a long cache; HTML stays no-cache.
+    // Assets are NOT versioned by filename, so they must not be cached as
+    // immutable: a redeploy would otherwise leave clients on stale code for a
+    // year. Short cache + ETag revalidation keeps deploys effective within
+    // minutes while still avoiding most requests. HTML stays no-cache.
     const cacheControl =
-      ext === '.html' ? 'no-cache' :
-      ['.js', '.css', '.woff2', '.woff', '.ttf', '.otf', '.svg', '.png', '.jpg', '.jpeg', '.ico', '.webp'].includes(ext)
-        ? 'public, max-age=31536000, immutable' : 'no-cache';
-    res.writeHead(200, {
+      ext === '.html' ? 'no-cache' : 'public, max-age=300';
+    const etag = 'W/"' + st.size.toString(16) + '-' + Math.round(st.mtimeMs).toString(16) + '"';
+    const headers = {
       'content-type': MIME[ext] || 'application/octet-stream',
       'content-length': st.size,
       'cache-control': cacheControl,
+      'etag': etag,
+      'last-modified': st.mtime.toUTCString(),
       'x-content-type-options': 'nosniff',
-    });
+    };
+    const reqEtag = req.headers['if-none-match'];
+    if (reqEtag && String(reqEtag) === etag) {
+      res.writeHead(304, { etag, 'cache-control': cacheControl });
+      return res.end();
+    }
+    res.writeHead(200, headers);
     if (req.method === 'HEAD') return res.end();
     const stream = fs.createReadStream(resolved);
     stream.on('error', () => res.destroy());

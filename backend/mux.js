@@ -19,13 +19,14 @@
  */
 
 const { spawn, execFile } = require('child_process');
-const http = require('http');
-const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const store = require('./lib/store');
 const config = require('./lib/config');
 const urlSafety = require('./lib/urlSafety');
+const httpSafe = require('./lib/httpSafe');
+const egressProxy = require('./lib/egressProxy');
+const storage = require('./lib/storage');
 const logger = require('./lib/logger');
 
 const DOWNLOADS_DIR = config.DOWNLOADS_DIR;
@@ -35,15 +36,6 @@ function activeJobCount() {
   let n = 0;
   for (const j of jobs.values()) if (j.state === 'analyzing' || j.state === 'running') n++;
   return n;
-}
-
-function freeBytes(dir) {
-  try {
-    const s = fs.statfsSync(dir);
-    return s.bavail * s.bsize;
-  } catch (_) {
-    return Infinity; // statfs unavailable — fall back to storage limit checks elsewhere
-  }
 }
 
 const jobs = new Map(); // `${uid}:${id}` -> job
@@ -114,41 +106,22 @@ function cleanReferer(video) {
  * keep the open-ended request.
  */
 function probeSize(url, referer, timeoutMs = 8000) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (val) => {
-      if (!settled) {
-        settled = true;
-        resolve(val);
+  const headers = { 'user-agent': USER_AGENT, range: 'bytes=0-0' };
+  if (referer) headers.referer = referer;
+  // lib/httpSafe validates the URL (and every redirect hop) before connecting.
+  return httpSafe
+    .safeRequest(url, { headers, timeoutMs, maxRedirects: 3 })
+    .then((res) => {
+      let size = 0;
+      if (res.status === 206) {
+        const m = /^bytes \d+-\d+\/(\d+)/i.exec(String(res.headers['content-range'] || ''));
+        if (m) size = Number(m[1]) || 0;
       }
-    };
-    const fail = () => finish({ size: 0, playlist: false });
-    let req;
-    try {
-      const mod = /^https:/i.test(url) ? https : http;
-      const headers = { 'user-agent': USER_AGENT, range: 'bytes=0-0' };
-      if (referer) headers.referer = referer;
-      req = mod.get(url, { headers }, (res) => {
-        let size = 0;
-        if (res.statusCode === 206) {
-          const m = /^bytes \d+-\d+\/(\d+)/i.exec(String(res.headers['content-range'] || ''));
-          if (m) size = Number(m[1]) || 0;
-        }
-        const playlist = /mpegurl|dash\+xml/i.test(String(res.headers['content-type'] || ''));
-        res.resume(); // drain the 1-byte body
-        finish({ size: playlist ? 0 : size, playlist });
-      });
-    } catch (_) {
-      fail();
-      return;
-    }
-    req.on('error', fail);
-    const t = setTimeout(() => {
-      try { req.destroy(); } catch (_) {}
-      fail();
-    }, timeoutMs);
-    if (t.unref) t.unref();
-  });
+      const playlist = /mpegurl|dash\+xml/i.test(String(res.headers['content-type'] || ''));
+      httpSafe.discard(res.stream);
+      return { size: playlist ? 0 : size, playlist };
+    })
+    .catch(() => ({ size: 0, playlist: false }));
 }
 
 /**
@@ -172,35 +145,12 @@ function boundedRange(probe, openProbe) {
  * (open-ended) request.
  */
 function probeOpenRange(url, referer, timeoutMs = 8000) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (val) => {
-      if (!settled) {
-        settled = true;
-        resolve(val);
-      }
-    };
-    let req;
-    try {
-      const mod = /^https:/i.test(url) ? https : http;
-      const headers = { 'user-agent': USER_AGENT, range: 'bytes=0-' };
-      if (referer) headers.referer = referer;
-      req = mod.get(url, { headers }, (res) => {
-        const status = res.statusCode || 0;
-        res.destroy(); // headers are all we need
-        finish({ openOk: status === 200 || status === 206 });
-      });
-    } catch (_) {
-      finish({ openOk: true });
-      return;
-    }
-    req.on('error', () => finish({ openOk: true }));
-    const t = setTimeout(() => {
-      try { req.destroy(); } catch (_) {}
-      finish({ openOk: true });
-    }, timeoutMs);
-    if (t.unref) t.unref();
-  });
+  const headers = { 'user-agent': USER_AGENT, range: 'bytes=0-' };
+  if (referer) headers.referer = referer;
+  return httpSafe
+    .safeRequest(url, { headers, timeoutMs, maxRedirects: 3, discard: true })
+    .then((res) => ({ openOk: res.status === 200 || res.status === 206 }))
+    .catch(() => ({ openOk: true }));
 }
 
 /** Probe duration + audio codec of a source URL; best effort. */
@@ -210,6 +160,8 @@ async function probeSource(url, referer, timeoutMs = 8000, extraHeader = '') {
   } catch (err) {
     return { duration: 0, audioCodec: '', blocked: err.message };
   }
+  // Connection-time SSRF filter for the child process (see lib/egressProxy).
+  const proxyUrl = await egressProxy.start().catch(() => null);
   return new Promise((resolve) => {
     let settled = false;
     const finish = (val) => {
@@ -222,6 +174,7 @@ async function probeSource(url, referer, timeoutMs = 8000, extraHeader = '') {
     try {
       const args = ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams',
         '-user_agent', USER_AGENT];
+      if (proxyUrl) args.push('-http_proxy', proxyUrl);
       // Per-input options apply to the probe target only; send the browser UA
       // always and the Referer / bounded Range when known (some CDNs 403
       // requests without them or with an open-ended range).
@@ -304,21 +257,71 @@ function fail(job, message) {
   job.state = 'error';
   job.error = message;
   job.phase = 'Failed';
+  stopSizeMonitor(job);
   // No-persistence: never keep a partial/failed output around.
   deleteFile(job.outFile);
   emitTo(job, 'error', { message });
 }
 
+// Output-size watchdog: MAX_MUX_BYTES is enforced against the REAL output file
+// (not an estimate), and the storage budget is enforced against the whole
+// downloads directory. A job that grows past either limit is killed.
+const SIZE_CHECK_MS = 1000;
+
+function startSizeMonitor(job) {
+  if (job.sizeTimer) return;
+  job.sizeTimer = setInterval(() => {
+    if (job.state !== 'running' && job.state !== 'analyzing') {
+      stopSizeMonitor(job);
+      return;
+    }
+    let size = 0;
+    try {
+      size = fs.statSync(job.outFile).size;
+    } catch (_) {}
+    job.outputBytes = size;
+    if (size > config.maxMuxBytes) {
+      killProc(job);
+      fail(job, 'Video exceeds the maximum download size');
+      return;
+    }
+    if (storage.usedBytes() > config.storageLimitBytes) {
+      killProc(job);
+      fail(job, 'Storage limit reached — try again after the current downloads are delivered');
+    }
+  }, SIZE_CHECK_MS);
+  if (job.sizeTimer.unref) job.sizeTimer.unref();
+}
+
+function stopSizeMonitor(job) {
+  if (job.sizeTimer) {
+    clearInterval(job.sizeTimer);
+    job.sizeTimer = null;
+  }
+}
+
+function killProc(job) {
+  if (!job.proc) return;
+  try {
+    job.proc.kill('SIGKILL');
+  } catch (_) {}
+}
+
 function runJob(job) {
-  // Enforced limits (not just reported): refuse if the disk cannot hold
-  // a max-size output or the job has already exceeded its timeout.
+  // Enforced limits (not just reported): refuse if the disk cannot hold a
+  // max-size output, the storage budget is exhausted, or the job has already
+  // exceeded its timeout.
   if (Date.now() - job.startedAt > config.jobTimeoutMs) {
     fail(job, 'Job timed out before starting');
     return;
   }
   fs.mkdirSync(DOWNLOADS_DIR, { recursive: true });
-  if (freeBytes(DOWNLOADS_DIR) < config.maxMuxBytes) {
+  if (storage.freeBytes(DOWNLOADS_DIR) < config.maxMuxBytes) {
     fail(job, 'Not enough free disk space for this download');
+    return;
+  }
+  if (storage.usedBytes() + config.maxMuxBytes > config.storageLimitBytes) {
+    fail(job, 'Storage limit reached — deliver or wait for the current downloads to expire');
     return;
   }
   const args = [
@@ -364,6 +367,8 @@ function runJob(job) {
   // ADTS->ASC bitstream filter is only correct for AAC-in-ADTS sources
   // (HLS/TS). MP4 sources already store AAC in ASC form.
   if (job.needsBsf) args.push('-bsf:a', 'aac_adtstoasc');
+  // Connection-time SSRF filter for the child process (lib/egressProxy.js).
+  if (job.proxyUrl) args.push('-http_proxy', job.proxyUrl);
   args.push('-movflags', '+faststart', '-y', job.outFile);
 
   let proc;
@@ -374,6 +379,7 @@ function runJob(job) {
     return;
   }
   job.proc = proc;
+  startSizeMonitor(job);
   // Per-job timeout: kill a hung ffmpeg rather than holding a slot forever.
   job.timeoutTimer = setTimeout(() => {
     try { proc.kill('SIGKILL'); } catch (_) {}
@@ -407,18 +413,32 @@ function runJob(job) {
 
   proc.on('error', (err) => {
     job.proc = null;
+    stopSizeMonitor(job);
     if (job.timeoutTimer) { clearTimeout(job.timeoutTimer); job.timeoutTimer = null; }
     fail(job, 'ffmpeg error: ' + (err && err.message ? err.message : 'unknown error'));
   });
 
   proc.on('close', (code) => {
     job.proc = null;
+    stopSizeMonitor(job);
     if (job.timeoutTimer) { clearTimeout(job.timeoutTimer); job.timeoutTimer = null; }
     if (job.state === 'error') return;
     let size = 0;
     try {
       size = fs.statSync(job.outFile).size;
     } catch (_) {}
+    job.outputBytes = size;
+    storage.invalidate();
+    // The size watchdog runs once a second; a fast job can finish between two
+    // ticks, so enforce the caps on the real output size here as well.
+    if (code === 0 && size > config.maxMuxBytes) {
+      fail(job, 'Video exceeds the maximum download size');
+      return;
+    }
+    if (code === 0 && storage.usedBytes() > config.storageLimitBytes) {
+      fail(job, 'Storage limit reached — deliver or wait for the current downloads to expire');
+      return;
+    }
     if (code === 0 && size > 0) {
       job.state = 'done';
       job.pct = 100;
@@ -434,80 +454,86 @@ function runJob(job) {
   });
 }
 
+/** Stop a job's timers and kill its ffmpeg process (used before replacing it). */
+function teardown(job) {
+  stopSizeMonitor(job);
+  if (job.timeoutTimer) {
+    clearTimeout(job.timeoutTimer);
+    job.timeoutTimer = null;
+  }
+  killProc(job);
+  deleteFile(job.outFile);
+}
+
+/** Record a failed job (blocked / busy / too large / invalid) and report it. */
+function errorJob(uid, id, sourceUrl, video, emit, phase, message, extra) {
+  // Paths are built from uid/id, so sanitise before joining — an invalid uid
+  // must never influence the output path.
+  const safeUid = store.isValidUid(uid) ? String(uid) : 'invalid';
+  const safeId = store.isValidId(id) ? String(id) : 'invalid';
+  const job = Object.assign(
+    {
+      uid, id, sourceUrl, video: video || null,
+      outFile: path.join(DOWNLOADS_DIR, safeUid + '_' + safeId + '.mp4'),
+      state: 'error', phase, pct: 0, outTimeSec: 0, totalDuration: 0,
+      startedAt: Date.now(), finishedAt: 0, lastEmitAt: 0, proc: null,
+      error: message, emit: emit || null, needsBsf: false,
+      outputBytes: 0, sizeTimer: null, timeoutTimer: null, proxyUrl: null,
+    },
+    extra || {}
+  );
+  jobs.set(jobKey(uid, id), job);
+  fail(job, message);
+  return job;
+}
+
 /**
- * Start (or return the existing) job for uid:id. Idempotent:
- *  - running/analyzing/done -> returns the existing job
- *  - error -> restarts a fresh job
+ * Start (or return the existing) job for uid:id. Idempotent, and it never
+ * replaces a live job:
+ *  - the existing entry is looked up FIRST, so a repeated request for an
+ *    active job returns it instead of overwriting the map entry while the
+ *    running ffmpeg process stays untracked (which undercounts active jobs and
+ *    lets the concurrency cap be exceeded);
+ *  - a stale entry (failed, or finished with its output already delivered) is
+ *    torn down — watchdog stopped, process killed, partial output removed —
+ *    before being replaced;
+ *  - error -> restarts a fresh job.
  */
 function start(uid, id, sourceUrl, video, emit) {
-  // An extractor video is a video-only format plus its separate audio-only
-  // format; keep the audio URL so runJob can merge the two.
-  const audioUrl = (video && video.audio_url) || null;
-  if (audioUrl && !urlSafety.checkUrl(audioUrl).ok) {
-    const badAudio = {
-      uid, id, sourceUrl, video: video || null, audioUrl,
-      outFile: path.join(DOWNLOADS_DIR, uid + '_' + id + '.mp4'),
-      state: 'error', phase: 'Blocked', pct: 0, outTimeSec: 0, totalDuration: 0,
-      startedAt: Date.now(), finishedAt: 0, lastEmitAt: 0, proc: null,
-      error: 'Blocked audio source', emit: emit || null, needsBsf: false,
-    };
-    jobs.set(jobKey(uid, id), badAudio);
-    fail(badAudio, 'Blocked audio source');
-    return badAudio;
-  }
-  // Sync SSRF check + enforced caps before creating any job state.
-  const syncCheck = urlSafety.checkUrl(sourceUrl);
-  if (!syncCheck.ok) {
-    const bad = {
-      uid, id, sourceUrl, video: video || null,
-      outFile: path.join(DOWNLOADS_DIR, uid + '_' + id + '.mp4'),
-      state: 'error', phase: 'Blocked', pct: 0, outTimeSec: 0, totalDuration: 0,
-      startedAt: Date.now(), finishedAt: 0, lastEmitAt: 0, proc: null,
-      error: 'Blocked source: ' + syncCheck.reason, emit: emit || null, needsBsf: false,
-    };
-    jobs.set(jobKey(uid, id), bad);
-    fail(bad, 'Blocked source: ' + syncCheck.reason);
-    return bad;
-  }
-  if (activeJobCount() >= config.maxMuxJobs) {
-    const full = {
-      uid, id, sourceUrl, video: video || null,
-      outFile: path.join(DOWNLOADS_DIR, uid + '_' + id + '.mp4'),
-      state: 'error', phase: 'Busy', pct: 0, outTimeSec: 0, totalDuration: 0,
-      startedAt: Date.now(), finishedAt: 0, lastEmitAt: 0, proc: null,
-      error: 'Too many concurrent mux jobs — try again shortly', emit: emit || null, needsBsf: false,
-    };
-    jobs.set(jobKey(uid, id), full);
-    fail(full, 'Too many concurrent mux jobs — try again shortly');
-    return full;
-  }
-  if (video && Number(video.estimate_size) > config.maxMuxBytes) {
-    const tooBig = {
-      uid, id, sourceUrl, video, outFile: path.join(DOWNLOADS_DIR, uid + '_' + id + '.mp4'),
-      state: 'error', phase: 'Too large', pct: 0, outTimeSec: 0, totalDuration: 0,
-      startedAt: Date.now(), finishedAt: 0, lastEmitAt: 0, proc: null,
-      error: 'Video exceeds the maximum download size', emit: emit || null, needsBsf: false,
-    };
-    jobs.set(jobKey(uid, id), tooBig);
-    fail(tooBig, 'Video exceeds the maximum download size');
-    return tooBig;
-  }
   const k = jobKey(uid, id);
   const existing = jobs.get(k);
   if (existing) {
-    // Restart when the previous job failed, or when it finished but its output
-    // is gone (already delivered and deleted — no-persistence policy). Jobs
-    // still running are untouched (the output file may not exist yet).
     const stale =
       existing.state === 'error' ||
       ((existing.state === 'done' || existing.state === 'delivered' || existing.state === 'expired') &&
         !fileExists(existing.outFile));
-    if (stale) {
-      jobs.delete(k);
-    } else {
+    if (!stale) {
       if (emit) existing.emit = emit;
       return existing;
     }
+    teardown(existing);
+    jobs.delete(k);
+  }
+
+  if (!store.isValidUid(uid) || !store.isValidId(id)) {
+    return errorJob(uid, id, sourceUrl, video, emit, 'Invalid', 'Invalid video identifier');
+  }
+  // An extractor video is a video-only format plus its separate audio-only
+  // format; keep the audio URL so runJob can merge the two.
+  const audioUrl = (video && video.audio_url) || null;
+  if (audioUrl && !urlSafety.checkUrl(audioUrl).ok) {
+    return errorJob(uid, id, sourceUrl, video, emit, 'Blocked', 'Blocked audio source', { audioUrl });
+  }
+  // Sync SSRF check + enforced caps before creating any job state.
+  const syncCheck = urlSafety.checkUrl(sourceUrl);
+  if (!syncCheck.ok) {
+    return errorJob(uid, id, sourceUrl, video, emit, 'Blocked', 'Blocked source: ' + syncCheck.reason);
+  }
+  if (activeJobCount() >= config.maxMuxJobs) {
+    return errorJob(uid, id, sourceUrl, video, emit, 'Busy', 'Too many concurrent mux jobs — try again shortly');
+  }
+  if (video && Number(video.estimate_size) > config.maxMuxBytes) {
+    return errorJob(uid, id, sourceUrl, video, emit, 'Too large', 'Video exceeds the maximum download size', { video });
   }
 
   const job = {
@@ -538,35 +564,55 @@ function start(uid, id, sourceUrl, video, emit) {
     audioProbe: null,
     sourceOpen: null,
     audioOpen: null,
+    // Enforced limits: real output bytes watched by the size watchdog.
+    outputBytes: 0,
+    sizeTimer: null,
+    timeoutTimer: null,
+    proxyUrl: null,
   };
   jobs.set(k, job);
 
   (async () => {
-    // Probe range behaviour + exact sizes of both inputs first (parallel
-    // 1-byte / headers-only GETs), then probe duration/codec with the
-    // resulting range override already in hand.
-    const [sourceProbe, sourceOpen, audioProbe, audioOpen] = await Promise.all([
-      probeSize(sourceUrl, job.referer),
-      probeOpenRange(sourceUrl, job.referer),
-      job.audioUrl ? probeSize(job.audioUrl, job.referer) : Promise.resolve(null),
-      job.audioUrl ? probeOpenRange(job.audioUrl, job.referer) : Promise.resolve(null),
-    ]);
-    job.sourceProbe = sourceProbe;
-    job.audioProbe = audioProbe;
-    job.sourceOpen = sourceOpen;
-    job.audioOpen = audioOpen;
-    const probe = await probeSource(sourceUrl, job.referer, undefined, boundedRange(sourceProbe, sourceOpen));
-    const cur = jobs.get(k);
-    if (cur !== job) return; // replaced
-    if (probe.blocked) { fail(job, 'Blocked source: ' + probe.blocked); return; }
-    if (probe.duration > config.maxMuxDurationSec) {
-      fail(job, 'Video exceeds the maximum duration (' + config.maxMuxDurationSec + 's)');
-      return;
+    try {
+      // Connection-time SSRF filter for ffmpeg/ffprobe (null when disabled).
+      job.proxyUrl = await egressProxy.start();
+      // Probe range behaviour + exact sizes of both inputs first (parallel
+      // 1-byte / headers-only GETs), then probe duration/codec with the
+      // resulting range override already in hand.
+      const [sourceProbe, sourceOpen, audioProbe, audioOpen] = await Promise.all([
+        probeSize(sourceUrl, job.referer),
+        probeOpenRange(sourceUrl, job.referer),
+        job.audioUrl ? probeSize(job.audioUrl, job.referer) : Promise.resolve(null),
+        job.audioUrl ? probeOpenRange(job.audioUrl, job.referer) : Promise.resolve(null),
+      ]);
+      job.sourceProbe = sourceProbe;
+      job.audioProbe = audioProbe;
+      job.sourceOpen = sourceOpen;
+      job.audioOpen = audioOpen;
+      const probe = await probeSource(sourceUrl, job.referer, undefined, boundedRange(sourceProbe, sourceOpen));
+      const cur = jobs.get(k);
+      if (cur !== job) return; // replaced
+      if (probe.blocked) {
+        fail(job, 'Blocked source: ' + probe.blocked);
+        return;
+      }
+      if (probe.duration > config.maxMuxDurationSec) {
+        fail(job, 'Video exceeds the maximum duration (' + config.maxMuxDurationSec + 's)');
+        return;
+      }
+      if (probe.duration > 0) job.totalDuration = probe.duration;
+      job.state = 'running';
+      job.phase = 'Processing…';
+      runJob(job);
+    } catch (err) {
+      // Any async setup failure must still end the job — otherwise it stays
+      // "analyzing" forever and holds a concurrency slot.
+      const cur = jobs.get(k);
+      if (cur === job) {
+        logger.error('mux_setup_failed', { message: err && err.message ? String(err.message).slice(0, 200) : 'unknown' });
+        fail(job, 'Could not start the download: ' + (err && err.message ? err.message : 'unknown error'));
+      }
     }
-    if (probe.duration > 0) job.totalDuration = probe.duration;
-    job.state = 'running';
-    job.phase = 'Processing…';
-    runJob(job);
   })();
 
   return job;
@@ -611,6 +657,7 @@ function markDelivered(uid, id) {
   } else {
     deleteFile(path.join(DOWNLOADS_DIR, uid + '_' + id + '.mp4'));
   }
+  storage.invalidate();
 }
 
 /** Wipe the downloads directory (called at startup: nothing survives restarts). */
@@ -629,6 +676,7 @@ function purge() {
       else fs.unlinkSync(p);
     } catch (_) {}
   }
+  storage.invalidate();
 }
 
 /** Periodically delete undelivered output (safety net for abandoned jobs). */
@@ -648,13 +696,18 @@ function sweep() {
   }
   const known = new Set();
   for (const job of jobs.values()) known.add(path.basename(job.outFile));
+  let removed = false;
   for (const e of entries) {
     if (!e.isFile() || known.has(e.name)) continue;
     const p = path.join(DOWNLOADS_DIR, e.name);
     try {
-      if (now - fs.statSync(p).mtimeMs > JOB_TTL_MS) deleteFile(p);
+      if (now - fs.statSync(p).mtimeMs > JOB_TTL_MS) {
+        deleteFile(p);
+        removed = true;
+      }
     } catch (_) {}
   }
+  if (removed) storage.invalidate();
 }
 
 function startSweep() {
@@ -691,4 +744,5 @@ module.exports = {
   startSweep,
   probeSource,
   activeJobCount,
+  jobFor: (uid, id) => jobs.get(jobKey(uid, id)) || null,
 };

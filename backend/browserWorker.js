@@ -31,7 +31,9 @@ const stealth = require('./lib/stealth');
 const config = require('./lib/config');
 const media = require('./lib/media');
 const urlSafety = require('./lib/urlSafety');
+const httpSafe = require('./lib/httpSafe');
 const extractor = require('./lib/extractor');
+const egressProxy = require('./lib/egressProxy');
 
 const VIEWPORT = { width: 1280, height: 720 };
 const PUMP_MS = 250;         // server frame pump interval (~4 fps backbone)
@@ -48,21 +50,37 @@ function setOrigin(origin) {
   ORIGIN = origin;
 }
 
-async function launchChromium() {
-  const browser = await chromium.launch({
+/** Chromium launch args: sandbox where the kernel allows it, egress proxy on. */
+async function chromiumArgs() {
+  const args = [
+    '--disable-dev-shm-usage',
+    '--disable-gpu',
+    '--autoplay-policy=no-user-gesture-required',
+    '--mute-audio',
+    ...stealth.LAUNCH_ARGS, // --disable-blink-features=AutomationControlled
+  ];
+  // Chromium's sandbox needs unprivileged user namespaces, which Docker's
+  // default seccomp profile blocks — hence CHROMIUM_SANDBOX (default off in
+  // containers). Set CHROMIUM_SANDBOX=1 + seccomp:unconfined to keep it.
+  if (!config.chromiumSandbox) args.unshift('--no-sandbox');
+  // Route every browser request through the connection-time SSRF filter so a
+  // page cannot reach a private address even after a re-resolution.
+  const proxyUrl = await egressProxy.start().catch(() => null);
+  if (proxyUrl) {
+    args.push('--proxy-server=' + proxyUrl, '--proxy-bypass-list=<-loopback>');
+  }
+  return args;
+}
+
+async function launchChromium(useChannel) {
+  const options = {
     headless: true,
-    // Full Chromium in "new headless" mode, not the headless-shell build:
-    // restores window.chrome, navigator.plugins and pdfViewerEnabled.
-    channel: 'chromium',
-    args: [
-      '--no-sandbox',
-      '--disable-dev-shm-usage',
-      '--disable-gpu',
-      '--autoplay-policy=no-user-gesture-required',
-      '--mute-audio',
-      ...stealth.LAUNCH_ARGS, // --disable-blink-features=AutomationControlled
-    ],
-  });
+    args: await chromiumArgs(),
+  };
+  // Full Chromium in "new headless" mode, not the headless-shell build:
+  // restores window.chrome, navigator.plugins and pdfViewerEnabled.
+  if (useChannel) options.channel = 'chromium';
+  const browser = await chromium.launch(options);
   // If the shared Chromium dies, drop the stale promise so the next
   // session relaunches instead of reusing a dead browser.
   try { browser.on('disconnected', () => { browserPromise = null; }); } catch (_) {}
@@ -71,12 +89,12 @@ async function launchChromium() {
 
 function getBrowser() {
   if (!browserPromise) {
-    browserPromise = launchChromium()
+    browserPromise = launchChromium(true)
       .catch(() => {
         // Full Chromium channel not installed (only headless shell present):
         // fall back to the headless shell — the stealth init script still
         // strips webdriver / plugins / chrome markers.
-        return launchChromiumNoChannel();
+        return launchChromium(false);
       })
       .catch((err) => {
         browserPromise = null;
@@ -84,22 +102,6 @@ function getBrowser() {
       });
   }
   return browserPromise;
-}
-
-async function launchChromiumNoChannel() {
-  const browser = await chromium.launch({
-    headless: true,
-    args: [
-      '--no-sandbox',
-      '--disable-dev-shm-usage',
-      '--disable-gpu',
-      '--autoplay-policy=no-user-gesture-required',
-      '--mute-audio',
-      ...stealth.LAUNCH_ARGS,
-    ],
-  });
-  try { browser.on('disconnected', () => { browserPromise = null; }); } catch (_) {}
-  return browser;
 }
 
 function safeHost(url) {
@@ -161,7 +163,9 @@ class Session {
     this.context = await browser.newContext({
       viewport: VIEWPORT,
       userAgent: USER_AGENT,
-      ignoreHTTPSErrors: true,
+      // Certificates are verified by default; IGNORE_HTTPS_ERRORS=1 is a
+      // local-fixture escape hatch only (never enable it in production).
+      ignoreHTTPSErrors: config.ignoreHttpsErrors,
       locale: 'en-US',
     });
     this.page = await this.context.newPage();
@@ -301,6 +305,8 @@ class Session {
     try {
       await extractor.extractStreaming(pageUrl, (entry) => {
         if (this.closed) return;
+        // Enforced cap: a channel page must not register thousands of videos.
+        if (delivered >= config.maxDetections) return;
         const video = this._buildExtractorVideo(entry, pageUrl);
         if (video) {
           delivered += 1;
@@ -350,6 +356,8 @@ class Session {
   async _processMedia(url, kind, resHeaders, hint) {
     const key = kind + '|' + url;
     if (this.detected.has(key)) return;
+    // Enforced detection cap (channel/playlist pages must not flood the UI).
+    if (this.detected.size >= config.maxDetections) return;
     this.detected.add(key);
     let video = null;
     try {
@@ -388,21 +396,22 @@ class Session {
 
   async _fetchPlaylist(url) {
     try {
-      await urlSafety.assertPublicUrl(url);
-    } catch (_) {
-      return null;
-    }
-    try {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 8000);
-      const res = await fetch(url, {
-        signal: ctrl.signal,
-        headers: { 'user-agent': USER_AGENT, accept: '*/*' },
-        redirect: 'follow',
+      const headers = { 'user-agent': USER_AGENT, accept: '*/*' };
+      // Playlist CDNs 403 without a Referer from the host page.
+      if (typeof this.pageUrl === 'string' && /^https?:\/\/\S+$/i.test(this.pageUrl)) {
+        headers.referer = this.pageUrl.replace(/[\r\n]+/g, '');
+      }
+      // lib/httpSafe validates the URL and every redirect hop and pins the
+      // connection to a validated address (no check-then-connect rebinding
+      // gap like a raw fetch() would have). Playlists are small; cap the body.
+      const res = await httpSafe.safeText(url, {
+        headers,
+        timeoutMs: 8000,
+        maxRedirects: 5,
+        maxBytes: 4 * 1024 * 1024,
       });
-      clearTimeout(timer);
-      if (!res.ok) return null;
-      const body = await res.text();
+      if (res.status < 200 || res.status >= 300) return null;
+      const body = res.text;
       if (!body || body.indexOf('#EXTM3U') === -1) return null;
       return detect.parseHlsPlaylist(body, res.url || url);
     } catch (_) {
