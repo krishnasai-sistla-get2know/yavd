@@ -1,6 +1,8 @@
-# Local deploy: frontend (nginx, port 8000) proxies /api, /adonis-ws and the
-# download pages to the backend service. Same-origin on http://localhost:8000,
-# so the frontend's derived origins and /api/assign-worker all line up.
+# Local deploy: frontend (nginx, published on 127.0.0.1:8000) proxies /api,
+# /adonis-ws and the download pages to the backend service. Same-origin on
+# http://localhost:8000, so the frontend's derived origins and
+# /api/assign-worker all line up. Both containers run unprivileged (no root
+# process, no extra capabilities).
 #
 #   docker compose up --build
 #   open http://localhost:8000
@@ -8,20 +10,31 @@
 services:
   frontend:
     build:
-      context: ./frontend
-      dockerfile: Containerfile
+      # Repo-root context: the image build regenerates the inline CSS blocks
+      # (scripts/inline-css.js) from frontend/css/ sources.
+      context: .
+      dockerfile: frontend/Containerfile
     image: ghcr.io/krishnasai-sistla-get2know/yavd-frontend:main
     ports:
-      - "8000:80"
+      # Loopback-only publication; the container itself listens on the
+      # unprivileged port 8080 (nginx runs as the nginx user).
+      - "127.0.0.1:8000:8080"
     depends_on:
       backend:
         condition: service_healthy
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
 
   backend:
     build:
-      context: ./backend
-      dockerfile: Containerfile
+      # Repo-root context: stage 1 regenerates backend/index.html's inline
+      # CSS block from frontend/css/ (the backend container serves no
+      # frontend files itself — nginx does).
+      context: .
+      dockerfile: backend/Containerfile
     image: ghcr.io/krishnasai-sistla-get2know/yavd-backend:main
     dns:
       - 94.140.14.14
@@ -29,7 +42,8 @@ services:
     environment:
       # Origin advertised to clients via /api/assign-worker (drives the WS URL).
       # Must be the public URL of the frontend, not the backend's internal port.
-      PUBLIC_ORIGIN: http://localhost:8000
+      # Override for LAN/custom-port deploys: PUBLIC_ORIGIN=http://<host>:<port>.
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost:8000}
       # No-persistence: the registry is in-memory and downloads are deleted
       # once delivered (plus a startup wipe), so /app/data is container-local
       # scratch space — deliberately NOT bind-mounted to the host.
@@ -42,3 +56,7 @@ services:
       retries: 5
       start_period: 10s
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

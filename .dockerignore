@@ -1,0 +1,9 @@
+# Both images build from the repo-root context (compose.yml + CI). Keep the
+# context small and never ship runtime state, dependency trees or local
+# notes into an image.
+.git
+.github
+**/node_modules
+data/
+backend/data/
+session-*.md

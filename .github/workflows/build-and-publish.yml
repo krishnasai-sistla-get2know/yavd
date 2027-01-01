@@ -27,6 +27,12 @@ jobs:
       - name: Install backend deps
         working-directory: backend
         run: npm ci
+      - name: Install ffmpeg/ffprobe (mux integration tests are required, not skipped)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version | head -1
+          ffprobe -version | head -1
       - name: Install Playwright Chromium (stealth smoke test)
         working-directory: backend
         run: npx playwright install --with-deps chromium
@@ -41,13 +47,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Both images build from the repo-root context: they regenerate the
+          # inline CSS blocks (scripts/inline-css.js) from frontend/css/ at
+          # build time.
           - name: backend
-            context: backend
+            context: .
             dockerfile: backend/Containerfile
             image: backend
             min-versions-to-keep: 1
           - name: frontend
-            context: frontend
+            context: .
             dockerfile: frontend/Containerfile
             image: frontend
             min-versions-to-keep: 2
@@ -118,25 +127,51 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.14.0'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      # Vendored CDN fallbacks must be byte-identical to the SRI-pinned cdnjs
+      # builds referenced by index.html — verify before publishing.
+      - name: Verify vendored libraries match pinned SRI hashes
+        working-directory: frontend
+        run: |
+          check() {
+            file="$1"; expected="$2"
+            actual="sha384-$(openssl dgst -sha384 -binary "$file" | openssl base64 -A)"
+            if [ "$actual" != "$expected" ]; then
+              echo "::error::$file does not match its pinned SRI hash ($actual != $expected)"
+              exit 1
+            fi
+            echo "OK $file"
+          }
+          check vendor/jquery.min.js sha384-1H217gwSVyLSIfaLxHbE7dRb3v4mYCKbpQvzx0cegeju1MVsGrX5xXxAvs/HgeFs
+          check vendor/bootstrap.bundle.min.js sha384-ka7Sk0Gln4gmtz2MlQnikT1wXgYsOg+OMhuP+IlRH9sENBO0LRn5q+8nbTov4+1p
+          check vendor/angular.min.js sha384-quGekMf1ic6tIOn1GgLl0Pzra4ZkFyTcaDW3hZRjORqPQe3HnTKGl+lNPpuh7Lwv
 
       # Same generation as frontend/Containerfile stage 1 (pinned
-      # terser@5.46.1 / clean-css-cli@5.6.3); the .min.js/.min.css
-      # companions are not checked in, so they must be built here.
+      # terser@5.46.1 / clean-css-cli@5.6.3 via frontend/package-lock.json);
+      # the .min.js/.min.css companions are not checked in, so they must be
+      # built here.
       - name: Generate minified companions
         working-directory: frontend
         run: |
-          printf '{"name":"assets","private":true}\n' > package.json
-          npm install --no-audit --no-fund --loglevel=warn terser@5.46.1 clean-css-cli@5.6.3
+          npm ci --no-audit --no-fund
           node_modules/.bin/terser js/disk.js --compress --mangle -o js/disk.min.js
           node_modules/.bin/terser js/Ws.browser.js --compress --mangle -o js/Ws.browser.min.js
           node_modules/.bin/cleancss -O2 css/app.css -o css/app.min.css
+
+      # The inlined <style> blocks in both pages are generated from
+      # css/icons.css + css/app.min.css — catch drift instead of shipping a
+      # stale hand-maintained copy.
+      - name: Check inline CSS blocks are in sync
+        run: node scripts/inline-css.js --check
 
       - name: Assemble static site
         run: |
           rm -rf _site
           mkdir -p _site
           cp frontend/index.html _site/
-          cp -r frontend/css frontend/js frontend/fonts frontend/images _site/
+          cp -r frontend/css frontend/js frontend/vendor frontend/fonts frontend/images _site/
           # frontend/Containerfile and nginx.conf are Docker-only and
           # are not published. .nojekyll serves the files as-is.
           touch _site/.nojekyll
@@ -145,6 +180,9 @@ jobs:
           test -f _site/js/Ws.browser.min.js
           test -f _site/css/app.min.css
           test -f _site/js/regenerator-runtime.min.js
+          test -f _site/vendor/jquery.min.js
+          test -f _site/vendor/bootstrap.bundle.min.js
+          test -f _site/vendor/angular.min.js
 
       - uses: actions/configure-pages@v5
 

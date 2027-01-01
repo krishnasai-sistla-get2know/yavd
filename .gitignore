@@ -1,3 +1,10 @@
 backend/node_modules/
+frontend/node_modules/
 backend/data/
 data/
+
+# Generated at image build (frontend/Containerfile) or by scripts/inline-css.js
+# inputs — never checked in:
+frontend/css/app.min.css
+frontend/js/disk.min.js
+frontend/js/Ws.browser.min.js

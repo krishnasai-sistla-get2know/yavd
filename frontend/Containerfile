@@ -1,42 +1,73 @@
 # ---------------------------------------------------------------------------
-# Stage 1 — minify the readable sources (JS + CSS).
+# Stage 1 — minify the readable sources (JS + CSS) and regenerate the inline
+# CSS blocks of both HTML pages.
 # The repo keeps only the readable sources; the .min.js / .min.css companions
-# are generated here at image-build time, so there are no redundant checked-in
-# copies to keep in sync. Tools are pinned to the versions that produced the
-# previous minified files (output is byte-identical): terser@5.46.1 for JS,
+# and the inlined <style> blocks are generated here at image-build time, so
+# there are no redundant checked-in copies to keep in sync. Tools are pinned
+# via frontend/package.json + lockfile (npm ci): terser@5.46.1 for JS,
 # clean-css-cli@5.6.3 (-O2) for CSS.
 # Local dev (`node server.js`) has no min files: backend/lib/static.js falls
 # back to serving the readable source for any missing *.min.js / *.min.css.
+# Build context is the REPO ROOT (compose.yml + CI) — the inline-CSS step
+# needs scripts/ and both pages.
 # ---------------------------------------------------------------------------
 FROM node:22.14.0-alpine AS assets
 WORKDIR /build
-# Multi-source COPY puts the files' contents into the destination, so the
-# trailing "js/" / "css/" recreate the layouts the minify commands expect.
-COPY js/disk.js js/Ws.browser.js js/
-COPY css/app.css css/
-RUN printf '{"name":"assets","private":true}\n' > package.json \
- && npm install --no-audit --no-fund --loglevel=warn terser@5.46.1 clean-css-cli@5.6.3 \
- && node_modules/.bin/terser js/disk.js --compress --mangle -o js/disk.min.js \
- && node_modules/.bin/terser js/Ws.browser.js --compress --mangle -o js/Ws.browser.min.js \
- && node_modules/.bin/cleancss -O2 css/app.css -o css/app.min.css
+
+# Build tools from the checked-in lockfile (reproducible installs). They are
+# devDependencies — do NOT pass --omit=dev here.
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+
+# Sources, in the layout the commands and scripts/inline-css.js expect
+# (paths are repo-root relative).
+COPY frontend/js/disk.js frontend/js/Ws.browser.js frontend/js/
+COPY frontend/css/ frontend/css/
+COPY frontend/index.html frontend/
+COPY backend/index.html backend/
+COPY scripts/ scripts/
+
+RUN node_modules/.bin/terser frontend/js/disk.js --compress --mangle -o frontend/js/disk.min.js \
+ && node_modules/.bin/terser frontend/js/Ws.browser.js --compress --mangle -o frontend/js/Ws.browser.min.js \
+ && node_modules/.bin/cleancss -O2 frontend/css/app.css -o frontend/css/app.min.css \
+ && node scripts/inline-css.js frontend/index.html backend/index.html
 
 # ---------------------------------------------------------------------------
 # Stage 2 — nginx: static site + reverse proxy to the backend service.
+# Runs UNPRIVILEGED: no root process, port 8080 (compose publishes
+# 127.0.0.1:8000 -> 8080).
 # ---------------------------------------------------------------------------
 FROM nginx:1.27.4-alpine
 
-COPY nginx.conf /etc/nginx/conf.d/default.conf
-COPY index.html /usr/share/nginx/html/
+# Patch the stock main config for a non-root master process:
+#  - drop the `user` directive (only meaningful when the master is root),
+#  - move the pid file to /tmp (stock /var/run is root-owned).
+# Temp paths move to /tmp via frontend/nginx.conf (http-context directives);
+# the dirs are pre-created and owned by nginx. Logs stay on the image's
+# /dev/stdout|stderr symlinks — opening your own /dev/stdout needs no
+# privileges, so log output is unchanged.
+RUN sed -i \
+      -e 's/^[[:space:]]*user[[:space:]].*$/# unprivileged: master runs as nginx (USER nginx below)/' \
+      -e 's#^[[:space:]]*pid[[:space:]].*$#pid        /tmp/nginx.pid;#' \
+      /etc/nginx/nginx.conf \
+ && mkdir -p /tmp/nginx/client_body /tmp/nginx/proxy /tmp/nginx/fastcgi /tmp/nginx/uwsgi /tmp/nginx/scgi \
+ && chown -R nginx:nginx /tmp/nginx
+
+COPY frontend/nginx.conf /etc/nginx/conf.d/default.conf
+COPY frontend/index.html /usr/share/nginx/html/
 # Copy each asset dir into its own named subdir (a bare multi-source COPY would
 # flatten the contents into the destination root).
-COPY css/ /usr/share/nginx/html/css/
-COPY js/ /usr/share/nginx/html/js/
-COPY fonts/ /usr/share/nginx/html/fonts/
-COPY images/ /usr/share/nginx/html/images/
-# Minified companions generated in stage 1 (overwrites any stale local copies
-# that COPY css/ and COPY js/ may have brought into the image).
-COPY --from=assets /build/css/app.min.css /usr/share/nginx/html/css/app.min.css
-COPY --from=assets /build/js/disk.min.js /usr/share/nginx/html/js/disk.min.js
-COPY --from=assets /build/js/Ws.browser.min.js /usr/share/nginx/html/js/Ws.browser.min.js
+COPY frontend/css/ /usr/share/nginx/html/css/
+COPY frontend/js/ /usr/share/nginx/html/js/
+COPY frontend/vendor/ /usr/share/nginx/html/vendor/
+COPY frontend/fonts/ /usr/share/nginx/html/fonts/
+COPY frontend/images/ /usr/share/nginx/html/images/
+# Regenerated in stage 1 (minified companions + inline-CSS-regenerated HTML;
+# these overwrite whatever the plain COPYs above brought in).
+COPY --from=assets /build/frontend/css/app.min.css /usr/share/nginx/html/css/app.min.css
+COPY --from=assets /build/frontend/js/disk.min.js /usr/share/nginx/html/js/disk.min.js
+COPY --from=assets /build/frontend/js/Ws.browser.min.js /usr/share/nginx/html/js/Ws.browser.min.js
+COPY --from=assets /build/frontend/index.html /usr/share/nginx/html/index.html
 
-EXPOSE 80
+EXPOSE 8080
+USER nginx

@@ -1,5 +1,29 @@
 # Backend service: Node API + WS + Playwright Chromium worker + ffmpeg muxing.
 # Pinned Node (see .nvmrc / package.json engines) — no floating tags.
+# Build context is the REPO ROOT (compose.yml + CI): stage 1 needs
+# frontend/css/ to regenerate the inline CSS block of backend/index.html.
+# The backend container serves NO frontend files itself — nginx serves those
+# (see AGENTS.md), which is why backend/index.html's /js/* and /vendor/* tags
+# are same-origin through the frontend proxy.
+
+# ---------------------------------------------------------------------------
+# Stage 1 — assets: generate app.min.css and regenerate backend/index.html's
+# inline CSS block (mirrors frontend/Containerfile stage 1; the checked-in
+# inline block may drift, the build always regenerates it).
+# ---------------------------------------------------------------------------
+FROM node:22.14.0-alpine AS assets
+WORKDIR /build
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/css/ frontend/css/
+COPY scripts/ scripts/
+COPY backend/index.html backend/
+RUN node_modules/.bin/cleancss -O2 frontend/css/app.css -o frontend/css/app.min.css \
+ && node scripts/inline-css.js backend/index.html
+
+# ---------------------------------------------------------------------------
+# Stage 2 — runtime.
+# ---------------------------------------------------------------------------
 FROM node:22.14.0-bookworm-slim
 
 # ffmpeg for download/mux jobs; curl fetches the yt-dlp binary below.
@@ -7,28 +31,44 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ffmpeg curl ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
-# extractor binary (yt-dlp, standalone Linux binary, pinned) for extractor detection: resolves
-# single videos, playlists and channels into their best video+audio formats.
+# extractor binary (yt-dlp, standalone Linux binary, pinned) for extractor
+# detection: resolves single videos, playlists and channels into their best
+# video+audio formats. Verify the downloaded artifact actually runs and
+# reports the pinned version — a corrupted/wrong download fails the build.
+ENV YTDLP_VERSION=2026.12.12
 RUN curl -L --fail -o /usr/local/bin/yt-dlp \
-      https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_linux \
- && chmod +x /usr/local/bin/yt-dlp
+      "https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp_linux" \
+ && chmod +x /usr/local/bin/yt-dlp \
+ && test "$(/usr/local/bin/yt-dlp --version)" = "$YTDLP_VERSION"
 
 WORKDIR /app
 
 # Dependencies first (better layer caching)
-COPY package.json package-lock.json ./
+COPY backend/package.json backend/package-lock.json ./
 RUN npm ci --omit=dev
 
 # Playwright Chromium + its system libraries
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 RUN npx playwright install --with-deps chromium
 
-COPY . .
+COPY backend/ ./
+# Regenerated inline CSS block (stage 1) overwrites the checked-in copy.
+COPY --from=assets /build/backend/index.html /app/index.html
 
-# Runtime state paths (see compose.yml for the ./data bind mount)
+# Runtime state paths — container-local scratch, deliberately NOT bind-mounted
+# (see compose.yml): the registry is in-memory and downloads are wiped at
+# startup and deleted once delivered.
 ENV DATA_DIR=/app/data \
     DOWNLOADS_DIR=/app/data/downloads \
     PORT=8000
+
+# Unprivileged runtime: the node user (uid 1000) owns the app tree and the
+# scratch dirs; no root process runs in the container. Chromium launches with
+# --no-sandbox by default (config.chromiumSandbox=false) because Docker's
+# default seccomp profile blocks the user namespaces its sandbox needs —
+# CHROMIUM_SANDBOX=1 + seccomp:unconfined re-enables it (see backend/lib/config.js).
+RUN mkdir -p /app/data/downloads && chown -R node:node /app
+USER node
 
 EXPOSE 8000
 
