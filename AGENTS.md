@@ -9,7 +9,7 @@ Git repo: SHA-256 object format, ~10 commits. `.gitignore` excludes `backend/nod
 
 ## Origins — the hardcoded-localhost fix
 
-The frontend no longer hardcodes `localhost:8000`. The inline config block in `index.html` derives `WORKER_DOMAIN`, `WS_DOMAIN`, `CF_WORKER_DOMAIN` from `window.location` (scheme-aware for WS). The WS URL `disk.js` actually builds comes from `/api/assign-worker`, which returns the backend's `ORIGIN` = `PUBLIC_ORIGIN` env (default `http://localhost:<PORT>`). Under Docker, `compose.yml` sets `PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost:8000}` — the frontend's published URL, overridable for LAN/custom-port deploys. If you change the published port, change `PUBLIC_ORIGIN` too. The download page (`backend/index.html`) uses relative `/js/...` and `/vendor/...` paths and `adonis.Ws`'s default origin (`window.location.host`) — origin-independent.
+The frontend no longer hardcodes `localhost:8000`. The inline config block in `index.html` derives `WORKER_DOMAIN`, `WS_DOMAIN`, `CF_WORKER_DOMAIN` from `window.location` (scheme-aware for WS). The WS URL `disk.js` actually builds comes from `/api/assign-worker`, which **derives the request's own origin** (Host / `X-Forwarded-Host` + `X-Forwarded-Proto`, falling back to `PUBLIC_ORIGIN`) — it must match the ACCESS origin, because the session cookie lives there and the WS handshake is authorized by it (a mismatched origin → no cookie → JOIN fails with "Sign in required" on every link). `PUBLIC_ORIGIN` (default `http://localhost:<PORT>`, set in `compose.yml` as `${PUBLIC_ORIGIN:-http://localhost:8000}`) remains the fallback, the cookie `Secure`-flag source and part of the WS Origin allowlist. nginx must forward the port: use `$http_host`, not `$host` (which strips it) — both in the `Host` and `X-Forwarded-Host` headers. The download page (`backend/index.html`) uses relative `/js/...` and `/vendor/...` paths and `adonis.Ws`'s default origin (`window.location.host`) — origin-independent.
 
 ## Entry points & load order (don't reorder without reason)
 
@@ -56,7 +56,7 @@ Modules:
 - `backend/fixtures/` — test media (`clip.mp4`, `hls/clip.m3u8`) used by the mux integration tests.
 
 ### HTTP routes
-- `GET /api/assign-worker` → plain text `PUBLIC_ORIGIN` (the worker origin clients use to build the WS URL).
+- `GET /api/assign-worker` → plain text worker origin for the WS URL: derived from the request's own Host / `X-Forwarded-Host` (+ `X-Forwarded-Proto`, scheme falls back to `PUBLIC_ORIGIN`'s), falling back to `PUBLIC_ORIGIN` when the headers are missing/unusable. It must be the ACCESS origin or the WS handshake carries no session cookie and JOIN fails with "Sign in required".
 - `GET|POST /api/session` → creates a session: `{uid, token}` + HttpOnly `SameSite=Strict` cookie. The uid is server-issued (`crypto.randomBytes`); nothing issues credentials for an arbitrary uid.
 - `GET /api/me` → `{status:"ok",data:{user:{uid}}}`; 401 without a valid session.
 - `GET /api/video/<uid>/<id>` → video record JSON. **[session: uid must match]**

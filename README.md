@@ -111,7 +111,7 @@ is wiped on every restart.
 |---|---|---|
 | `PORT` | `8000` | Backend HTTP/WS listen port (`0` = ephemeral, used by tests) |
 | `BIND_HOST` | `0.0.0.0` | Interface to bind — `0.0.0.0` inside the container (nginx reaches it over the compose network); set `127.0.0.1` for a loopback-only local run |
-| `PUBLIC_ORIGIN` | `http://localhost:<PORT>` | Origin advertised to clients via `/api/assign-worker` (used to build the WS URL). Set to the **frontend's** public URL — `compose.yml` exposes `PUBLIC_ORIGIN=${PUBLIC_ORIGIN:-http://localhost:8000}` for LAN/custom-port deploys |
+| `PUBLIC_ORIGIN` | `http://localhost:<PORT>` | Fallback origin for `/api/assign-worker` (which otherwise reports the **request's own origin** — Host / `X-Forwarded-Host` + `X-Forwarded-Proto` — so the WS URL always matches the page and the session cookie is sent), plus the cookie `Secure` flag and the WS Origin allowlist. `compose.yml` exposes `PUBLIC_ORIGIN=${PUBLIC_ORIGIN:-http://localhost:8000}`; set it for LAN/custom-port/https deploys |
 | `STATIC_ROOT` | `../frontend` | Directory the backend serves statically (local dev only; unused in Docker) |
 | `DATA_DIR` | `backend/data` | Scratch dir (registry is in-memory; any leftover `videos.json` is deleted at startup) |
 | `DOWNLOADS_DIR` | `../data/downloads` | Where muxed output is written (temporary — deleted once delivered, wiped at startup) |
@@ -148,7 +148,12 @@ restart — set `SESSION_SECRET` to a stable value if you want them to survive r
 
 The frontend no longer hardcodes `localhost:8000`: `index.html` derives
 `WORKER_DOMAIN`, `WS_DOMAIN` and `CF_WORKER_DOMAIN` from `window.location`, and the WS URL
-built by `disk.js` comes from `/api/assign-worker`. Under Docker, nginx publishes the app on
+built by `disk.js` comes from `/api/assign-worker`, which reports the **request's own origin**
+(Host / `X-Forwarded-Host` + `X-Forwarded-Proto`, falling back to `PUBLIC_ORIGIN`). That
+matters because the session cookie lives on the origin the user actually accessed — if the WS
+URL pointed at a different host (e.g. `PUBLIC_ORIGIN` while the user is on `127.0.0.1` or a
+LAN IP), the handshake would carry no cookie and every JOIN would fail with "Sign in
+required". Under Docker, nginx publishes the app on
 **`127.0.0.1:8000`** (loopback-only; the container listens unprivileged on 8080) and proxies
 all backend routes on the same origin, so the app works from any host/port. To change the
 port, edit the `127.0.0.1:8000:8080` mapping in `compose.yml` and set `PUBLIC_ORIGIN`
@@ -213,7 +218,7 @@ data/                     # runtime scratch (temporary muxed downloads) — giti
 
 | Route | Method | Purpose |
 |---|---|---|
-| `/api/assign-worker` | GET | Returns the worker origin (plain text) clients use to build the WS URL |
+| `/api/assign-worker` | GET | Returns the worker origin (plain text) clients use to build the WS URL — derived from the request's own Host / `X-Forwarded-Host` (+ `X-Forwarded-Proto`), falling back to `PUBLIC_ORIGIN`, so the WS handshake carries the session cookie on any access host |
 | `/api/session` | GET/POST | Create a session: `{uid, token}` + HttpOnly `SameSite=Strict` cookie (uid is server-issued, `crypto.randomBytes`) |
 | `/api/me` | GET | Session check → `{user:{uid}}` (401 when no valid session) |
 | `/api/video/<uid>/<id>` | GET | Video record JSON `[session]` |

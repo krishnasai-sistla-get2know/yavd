@@ -125,6 +125,37 @@ test('health is public and reports storage + job state', async () => {
   assert.equal(body.storage.limit_bytes, config.storageLimitBytes);
 });
 
+test('assign-worker reports the access origin (Host / X-Forwarded-*) so the WS cookie matches', async () => {
+  // The WS URL is built from this response; it must be the origin the user
+  // actually accessed, or the session cookie (which lives on that origin) is
+  // not sent with the WS handshake and JOIN fails with "Sign in required".
+  const get = (headers) =>
+    new Promise((resolve, reject) => {
+      http.get(base + '/api/assign-worker', { headers }, (res) => {
+        let body = '';
+        res.on('data', (c) => (body += c));
+        res.on('end', () => resolve({ status: res.statusCode, body }));
+      }).on('error', reject);
+    });
+  const port = server.address().port;
+  // Host header only: the scheme falls back to PUBLIC_ORIGIN's (http).
+  let r = await get({ host: '127.0.0.1:' + port });
+  assert.equal(r.status, 200);
+  assert.equal(r.body, 'http://127.0.0.1:' + port);
+  // X-Forwarded-Proto wins for the scheme (TLS-terminating proxy).
+  r = await get({ host: '127.0.0.1:' + port, 'x-forwarded-proto': 'https' });
+  assert.equal(r.body, 'https://127.0.0.1:' + port);
+  // X-Forwarded-Host wins over Host (an outer proxy in front of nginx).
+  r = await get({ host: 'backend:8000', 'x-forwarded-host': 'videos.example.com' });
+  assert.equal(r.body, 'http://videos.example.com');
+  // Unusable Host (path/query) falls back to PUBLIC_ORIGIN.
+  r = await get({ host: 'evil.example.com/path?x=1' });
+  assert.equal(r.body, config.PUBLIC_ORIGIN);
+  // IPv6 loopback host is accepted.
+  r = await get({ host: '[::1]:' + port });
+  assert.equal(r.body, 'http://[::1]:' + port);
+});
+
 test('storage reports the enforced limit and never a negative allowance', async () => {
   const res = await request('/api/storage');
   const body = await res.json();

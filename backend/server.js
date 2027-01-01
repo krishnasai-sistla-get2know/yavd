@@ -51,6 +51,41 @@ const STORAGE_LIMIT_BYTES = config.storageLimitBytes;
 const USER_AGENT = config.USER_AGENT;
 const STARTED_AT = Date.now();
 
+// Scheme fallback for request-derived origins: PUBLIC_ORIGIN's own scheme when
+// the proxy does not send X-Forwarded-Proto (https deployments set it).
+const ORIGIN_PROTO_FALLBACK = (() => {
+  try {
+    return new URL(ORIGIN).protocol === 'https:' ? 'https' : 'http';
+  } catch (_) {
+    return 'http';
+  }
+})();
+
+/**
+ * The origin clients should use for same-origin requests — /api/assign-worker
+ * reports it and disk.js builds the WS URL from it. Derived from the request
+ * itself (X-Forwarded-Proto + X-Forwarded-Host, else Host) so it matches the
+ * host the user actually accessed (localhost vs 127.0.0.1 vs LAN IP vs
+ * domain): the session cookie lives on the ACCESS origin and must be sent
+ * with the WS handshake, or JOIN fails with "Sign in required". Falls back to
+ * PUBLIC_ORIGIN when the headers are missing or unusable.
+ */
+function requestOrigin(req) {
+  const fwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const proto = fwdProto === 'http' || fwdProto === 'https' ? fwdProto : ORIGIN_PROTO_FALLBACK;
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  if (!host || !/^[a-z0-9._[\]:%]+$/i.test(host)) return ORIGIN;
+  let u;
+  try {
+    u = new URL(proto + '://' + host);
+  } catch (_) {
+    return ORIGIN;
+  }
+  // Only a bare origin: no path, query, credentials or fragment.
+  if (u.pathname !== '/' || u.search || u.hash || u.username || u.password) return ORIGIN;
+  return u.origin;
+}
+
 // Per-IP rate limiting (sliding window, in-memory).
 const rateBuckets = new Map(); // ip -> {window, count}
 function rateAllowed(ip, limit) {
@@ -353,7 +388,7 @@ const server = http.createServer(async (req, res) => {
 
     // --- assign-worker ---
     if (pathname === '/api/assign-worker' && (method === 'GET' || method === 'HEAD')) {
-      return sendText(res, 200, ORIGIN);
+      return sendText(res, 200, requestOrigin(req));
     }
 
     // --- video lookup ---
