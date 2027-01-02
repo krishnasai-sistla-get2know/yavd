@@ -38,7 +38,7 @@ RUN node scripts/build-assets.js --frontend
 # Runs UNPRIVILEGED: no root process, port 8080 (compose publishes
 # 127.0.0.1:8000 -> 8080).
 # ---------------------------------------------------------------------------
-FROM nginx:1.27.4-alpine@sha256:4ff102c5d78d254a6f0da062b3cf39eaf07f01eec0927fd21e219d0af8bc0591
+FROM nginx:1.31.0-alpine@sha256:2f07d83bf561b506400dc183b1b2003803e39efbd22451f848adaba14d28c7c7
 
 # Patch the stock main config for a non-root master process:
 #  - drop the `user` directive (only meaningful when the master is root),
