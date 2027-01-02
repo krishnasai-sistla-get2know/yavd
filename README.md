@@ -39,14 +39,38 @@ The app is split into two services, each with its own `Containerfile`, wired tog
 - **Download** a detected video: the server muxes/copies it with `ffmpeg` and streams the
   result back as an attachment, with a live progress bar.
 
-## Privacy guarantee — no persistence
+## Privacy guarantee — server-side no persistence, client-side localStorage
 
-YAVD is designed so **nothing about your videos survives a restart**:
+The no-persistence guarantee applies to the **server**. Your browser
+keeps a small amount of state locally (see below) — that is a
+client-side exception, not server storage.
+
+**Server-side — nothing about your videos survives a restart:**
 
 - The video registry is **in-memory only** — any leftover `videos.json` is deleted at startup.
 - Muxed downloads are written to a temporary dir and **deleted the moment they are fully delivered** to your browser (undelivered files are swept after ~15 minutes; failed jobs leave no partial file).
 - Under Docker the backend's data dir is **container-local scratch**, deliberately **not bind-mounted** to the host.
 - User URLs are never written to logs — logs are structured JSON recording only hostnames and event names.
+
+**Client-side — persists in your browser's `localStorage`:**
+
+| Key | What it stores |
+|---|---|
+| `video_downloader:uid` | The server-issued session uid (needed to key API/WS calls) |
+| `video_downloader:download` | The id of the video you last chose to download |
+| `video_downloader:videos` | The detected-video list, so it can be restored on reload |
+
+These keys stay in the browser until you clear them — the server does
+not store them, and restarting the server does not clear them.
+The session cookie itself is HttpOnly and expires with the session
+lifetime.
+
+**Clearing browser data:** in a browser, use the site's
+"Clear site data" / "Clear browsing data" option (for example, Chrome:
+Settings → Privacy and security → Site settings → clear the site's
+data; Firefox: Settings → Privacy → Clear Data). Or open the browser
+console on the origin and run `localStorage.clear()`. After clearing,
+reload — a new server session is created on load.
 
 This is a guarantee, not a preference: do not bind-mount the backend data dir or persist the registry without removing the startup wipes (`store.purge()` / `mux.purge()`).
 
@@ -71,7 +95,7 @@ scratch space, not a bind mount).
 
 Requirements:
 
-- **Node.js** 22.14.0 (pinned in `.nvmrc` and `backend/package.json` `engines`).
+- **Node.js** 22.14.0 — pinned exactly in `.nvmrc`, CI and the Containerfiles; `engines` in `package.json` declares the supported range `>=22.14.0 <23.0.0` (a newer 22.x patch is fine locally).
 - **ffmpeg** and **ffprobe** on your `PATH` (used for download muxing).
 - **Playwright Chromium** (installed automatically by `npm install` / `npx playwright install chromium`).
 
@@ -80,8 +104,12 @@ cd backend
 npm install                 # installs ws + playwright
 npx playwright install chromium   # if the browser isn't already cached
 node server.js              # or: npm start
-npm test                   # node:test suite (unit + HTTP/WS integration + fixture mux)
+npm test                   # node:test suite (unit + HTTP/WS integration + fixture mux + browser smoke)
 ```
+
+From the repo root, `npm run assets:build` / `npm run assets:check` generate
+and verify the frontend assets, and `npm test` runs the frontend smoke tests
+plus the backend suite.
 
 The mux integration tests are **required, not skipped**: they fail when ffmpeg/ffprobe is
 missing (CI installs it), so a dependency regression can never pass silently.
@@ -103,7 +131,8 @@ Detected videos and your session uid persist in your browser's `localStorage`
 (`video_downloader:uid`, `video_downloader:download`, `video_downloader:videos`) — that's
 client-side only; the uid itself is the server-issued session uid (see *Sessions &
 authorization* below). The server keeps **no** record of them: the registry is in-memory and
-is wiped on every restart.
+is wiped on every restart. Clearing the browser's site data (see *Privacy guarantee*
+above) removes the client-side copies.
 
 ## Configuration
 
@@ -160,6 +189,21 @@ port, edit the `127.0.0.1:8000:8080` mapping in `compose.yml` and set `PUBLIC_OR
 accordingly (e.g. `PUBLIC_ORIGIN=http://<host>:<port> docker compose up`). The `?worker=`
 URL override is disabled (`VF_ALLOW_WORKER_OVERRIDE = false`).
 
+## Dependency lifecycle
+
+- **Node:** exact pin 22.14.0 in `.nvmrc`, CI and Containerfiles;
+  supported range `>=22.14.0 <23.0.0` in `engines`.
+- **AngularJS 1.8.3:** end-of-life (final release, no security
+  fixes). Documented exception: vendored, SRI-pinned, byte-identical
+  to the pinned cdnjs build, with a migration plan — see
+  `docs/dependency-lifecycle.md`.
+- **Bootstrap 5.1.3 / nginx 1.27.4:** upgraded through Dependabot
+  PRs gated by `assets:check`, image builds and Trivy scan.
+- **Automated checks in CI:** `npm audit --audit-level=high`
+  (backend + frontend) and Trivy container-image scanning
+  (HIGH/CRITICAL, fixable) on pull requests. Dependabot covers
+  GitHub Actions (full SHAs), npm and Containerfile base images.
+
 ## Project structure
 
 ```
@@ -185,9 +229,12 @@ frontend/
   css/icons.css           # Bootstrap Icons 1.13.1 subset — 4.2KB woff2 as a data: URI, inlined
   fonts/bootstrap-icons.woff2  # icon-font source for regenerating icons.css (not served)
   images/                 # logo.svg, hero.svg, logo.ico, blank.jpeg (thumbnail fallback)
+package.json             # root scripts: assets:build, assets:check, test (smoke + backend)
 scripts/
+  build-assets.js         # single source of truth for minification + inline-CSS regeneration
   inline-css.js           # regenerates the inlined <style> blocks of both pages from
                           # css/icons.css + css/app.min.css (--check mode catches drift)
+  frontend-smoke.test.js  # checked-in frontend smoke tests (loader, session, WS, download flow)
 backend/
   Containerfile           # node + ffmpeg + Playwright Chromium image (USER node, yt-dlp verified at build)
   server.js               # HTTP server + routing (delegates WS/static to lib/)
@@ -210,7 +257,12 @@ backend/
   test/                  # node:test suite (unit + HTTP/WS integration + fixture mux)
   fixtures/               # test media (clip.mp4, hls/clip.m3u8)
   package.json            # ws + playwright
-.github/workflows/build-and-publish.yml  # CI: tests (with ffmpeg) + GHCR build/publish for both images + GitHub Pages publish (frontend only, SRI-verified vendor + inline-CSS drift check)
+.github/workflows/build-and-publish.yml  # CI: tests + npm audits, frontend gate (assets/syntax/SRI/smoke), Trivy scan, GHCR build/publish for both images + GitHub Pages publish
+.github/dependabot.yml    # weekly updates for actions (SHAs), npm and Containerfile images
+CONTRIBUTING.md          # contribution, asset and supply-chain rules
+SECURITY.md              # security reporting and known limitations
+docs/dependency-lifecycle.md  # EOL exception (AngularJS), upgrade process, review cadence
+LICENSE                 # ISC
 data/                     # runtime scratch (temporary muxed downloads) — gitignored
 ```
 

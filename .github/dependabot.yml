@@ -1,0 +1,52 @@
+# Dependabot: keep pinned supply-chain inputs current without floating
+# tags. Updates are opened as PRs (never applied automatically); the
+# SHA-pinned actions and digest-pinned base images are bumped here, and
+# the PR gates (frontend gate, container scan, image builds) must pass
+# before merging.
+version: 2
+updates:
+  # GitHub Actions: bump the full commit SHAs in the workflows.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    labels: ["dependencies", "ci"]
+    reviewers:
+      - "krishnasai-sistla-get2know"
+
+  # Backend runtime dependencies (ws, playwright).
+  - package-ecosystem: "npm"
+    directory: "/backend"
+    schedule:
+      interval: "weekly"
+    labels: ["dependencies", "backend"]
+
+  # Frontend build tools (terser, clean-css-cli).
+  - package-ecosystem: "npm"
+    directory: "/frontend"
+    schedule:
+      interval: "weekly"
+    labels: ["dependencies", "frontend"]
+
+  # Root scripts package (no runtime dependencies; kept for completeness
+  # if root dependencies are added).
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    labels: ["dependencies"]
+
+  # Container base images in the Containerfiles (node and nginx).
+  # Dependabot supports Containerfile (not only Dockerfile) and proposes
+  # digest bumps for the pinned FROM lines.
+  - package-ecosystem: "docker"
+    directory: "/backend"
+    schedule:
+      interval: "weekly"
+    labels: ["dependencies", "backend", "container"]
+
+  - package-ecosystem: "docker"
+    directory: "/frontend"
+    schedule:
+      interval: "weekly"
+    labels: ["dependencies", "frontend", "container"]
