@@ -1,0 +1,15 @@
+{
+  "name": "yavd",
+  "version": "1.0.0",
+  "private": true,
+  "description": "YAVD — yet another video downloader: root scripts for asset generation and tests. Runtime dependencies live in backend/package.json and frontend/package.json.",
+  "license": "ISC",
+  "engines": {
+    "node": ">=22.14.0 <23.0.0"
+  },
+  "scripts": {
+    "assets:build": "node scripts/build-assets.js --all",
+    "assets:check": "node scripts/build-assets.js --check",
+    "test": "node --test scripts/frontend-smoke.test.js && npm --prefix backend test"
+  }
+}

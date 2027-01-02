@@ -11,20 +11,23 @@
 # inline CSS block (mirrors frontend/Containerfile stage 1; the checked-in
 # inline block may drift, the build always regenerates it).
 # ---------------------------------------------------------------------------
-FROM node:22.14.0-alpine AS assets
+# Digest-pinned base images (tag + digest): Dependabot proposes the digest
+# bump when a new 22.14.0 build is published; never float the tag alone.
+FROM node:22.14.0-alpine@sha256:9bef0ef1e268f60627da9ba7d7605e8831d5b56ad07487d24d1aa386336d1944 AS assets
 WORKDIR /build
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 COPY frontend/css/ frontend/css/
 COPY scripts/ scripts/
 COPY backend/index.html backend/
-RUN node_modules/.bin/cleancss -O2 frontend/css/app.css -o frontend/css/app.min.css \
- && node scripts/inline-css.js backend/index.html
+# Single source of truth for asset generation (scripts/build-assets.js):
+# minifies app.css and regenerates backend/index.html's inline-CSS block.
+RUN node scripts/build-assets.js --backend
 
 # ---------------------------------------------------------------------------
 # Stage 2 — runtime.
 # ---------------------------------------------------------------------------
-FROM node:22.14.0-bookworm-slim
+FROM node:22.14.0-bookworm-slim@sha256:1c18d9ab3af4585870b92e4dbc5cac5a0dc77dd13df1a5905cea89fc720eb05b
 
 # ffmpeg for download/mux jobs; curl fetches the yt-dlp binary below.
 RUN apt-get update \
@@ -33,13 +36,23 @@ RUN apt-get update \
 
 # extractor binary (yt-dlp, standalone Linux binary, pinned) for extractor
 # detection: resolves single videos, playlists and channels into their best
-# video+audio formats. Verify the downloaded artifact actually runs and
-# reports the pinned version — a corrupted/wrong download fails the build.
-ENV YTDLP_VERSION=2026.12.12
+# video+audio formats. YTDLP_SHA256 is the yt-dlp_linux entry from the
+# official SHA2-256SUMS for this version (transcribed at pin time, and
+# cross-checked against the downloaded SHA2-256SUMS at build time). A
+# substituted or corrupted binary fails the build: the pinned hash must
+# match both the official manifest and the downloaded file, and the
+# binary must report the pinned version.
+ENV YTDLP_VERSION=2026.12.12 \
+    YTDLP_SHA256=57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a
 RUN curl -L --fail -o /usr/local/bin/yt-dlp \
       "https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp_linux" \
+ && curl -L --fail -o /tmp/SHA2-256SUMS \
+      "https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/SHA2-256SUMS" \
+ && grep -q "^${YTDLP_SHA256}  yt-dlp_linux$" /tmp/SHA2-256SUMS \
+ && printf '%s  /usr/local/bin/yt-dlp\n' "$YTDLP_SHA256" | sha256sum -c - \
  && chmod +x /usr/local/bin/yt-dlp \
- && test "$(/usr/local/bin/yt-dlp --version)" = "$YTDLP_VERSION"
+ && test "$(/usr/local/bin/yt-dlp --version)" = "$YTDLP_VERSION" \
+ && rm -f /tmp/SHA2-256SUMS
 
 WORKDIR /app
 

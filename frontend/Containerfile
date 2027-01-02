@@ -11,7 +11,9 @@
 # Build context is the REPO ROOT (compose.yml + CI) — the inline-CSS step
 # needs scripts/ and both pages.
 # ---------------------------------------------------------------------------
-FROM node:22.14.0-alpine AS assets
+# Digest-pinned base images (tag + digest): Dependabot proposes the digest
+# bump when a new 22.14.0 build is published; never float the tag alone.
+FROM node:22.14.0-alpine@sha256:9bef0ef1e268f60627da9ba7d7605e8831d5b56ad07487d24d1aa386336d1944 AS assets
 WORKDIR /build
 
 # Build tools from the checked-in lockfile (reproducible installs). They are
@@ -19,25 +21,24 @@ WORKDIR /build
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 
-# Sources, in the layout the commands and scripts/inline-css.js expect
-# (paths are repo-root relative).
+# Sources, in the layout scripts/build-assets.js and scripts/inline-css.js
+# expect (paths are repo-root relative).
 COPY frontend/js/disk.js frontend/js/Ws.browser.js frontend/js/
 COPY frontend/css/ frontend/css/
 COPY frontend/index.html frontend/
 COPY backend/index.html backend/
 COPY scripts/ scripts/
 
-RUN node_modules/.bin/terser frontend/js/disk.js --compress --mangle -o frontend/js/disk.min.js \
- && node_modules/.bin/terser frontend/js/Ws.browser.js --compress --mangle -o frontend/js/Ws.browser.min.js \
- && node_modules/.bin/cleancss -O2 frontend/css/app.css -o frontend/css/app.min.css \
- && node scripts/inline-css.js frontend/index.html backend/index.html
+# Single source of truth for asset generation (scripts/build-assets.js):
+# minifies JS + CSS and regenerates both pages' inline-CSS blocks.
+RUN node scripts/build-assets.js --frontend
 
 # ---------------------------------------------------------------------------
 # Stage 2 — nginx: static site + reverse proxy to the backend service.
 # Runs UNPRIVILEGED: no root process, port 8080 (compose publishes
 # 127.0.0.1:8000 -> 8080).
 # ---------------------------------------------------------------------------
-FROM nginx:1.27.4-alpine
+FROM nginx:1.27.4-alpine@sha256:4ff102c5d78d254a6f0da062b3cf39eaf07f01eec0927fd21e219d0af8bc0591
 
 # Patch the stock main config for a non-root master process:
 #  - drop the `user` directive (only meaningful when the master is root),

@@ -1,5 +1,10 @@
 name: Build & publish containers
 
+# All third-party actions are pinned to full commit SHAs (the trailing
+# comment is the version tag the SHA was resolved from). Dependabot
+# (github-actions) proposes SHA bumps when a new tag is published.
+# A tag alone is mutable; a SHA is not.
+
 on:
   push:
     branches: [main]
@@ -18,8 +23,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22.14.0'
           cache: npm
@@ -27,6 +32,14 @@ jobs:
       - name: Install backend deps
         working-directory: backend
         run: npm ci
+      - name: Audit backend dependencies (fail on high/critical)
+        working-directory: backend
+        run: npm audit --audit-level=high
+      - name: Install frontend build tools and audit them
+        working-directory: frontend
+        run: |
+          npm ci
+          npm audit --audit-level=high
       - name: Install ffmpeg/ffprobe (mux integration tests are required, not skipped)
         run: |
           sudo apt-get update
@@ -40,9 +53,73 @@ jobs:
         working-directory: backend
         run: npm test
 
+  # Pull-request gate for the frontend: generated assets, drift check,
+  # syntax checks and checked-in smoke tests run on every PR (and on
+  # pushes, where they also guard the Pages publish). Image builds for
+  # PRs are enforced by the `build` job below, which runs on PRs too.
+  frontend:
+    name: Frontend gate (assets, syntax, smoke)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22.14.0'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend build tools
+        working-directory: frontend
+        run: npm ci
+      # Single source of truth: scripts/build-assets.js (not duplicated
+      # terser/cleancss commands).
+      - name: Generate minified JS/CSS and regenerate inline CSS
+        run: npm run assets:build
+      - name: Check inline-CSS drift, syntax and vendored SRI hashes
+        run: npm run assets:check
+      - name: Run checked-in frontend smoke tests
+        run: node --test scripts/frontend-smoke.test.js
+      - name: Generated companions must exist after the build
+        run: |
+          test -f frontend/js/disk.min.js
+          test -f frontend/js/Ws.browser.min.js
+          test -f frontend/css/app.min.css
+          test -f frontend/js/regenerator-runtime.min.js
+
+  # Container image scan (Trivy) on pull requests: builds both images
+  # locally and fails on fixable HIGH/CRITICAL findings. Base-image
+  # findings are fixed by a Dependabot digest bump, not by weakening
+  # the scan.
+  scan:
+    name: Container scan (Trivy)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: backend
+            context: .
+            dockerfile: backend/Containerfile
+          - name: frontend
+            context: .
+            dockerfile: frontend/Containerfile
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build image for scanning
+        run: docker build --file ${{ matrix.dockerfile }} --tag yavd-${{ matrix.name }}:scan ${{ matrix.context }}
+      - uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          image: yavd-${{ matrix.name }}:scan
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+          vuln-type: os,library
+          format: table
+
   build:
     runs-on: ubuntu-latest
-    needs: test
+    needs: [test, frontend]
     strategy:
       fail-fast: false
       matrix:
@@ -61,21 +138,21 @@ jobs:
             image: frontend
             min-versions-to-keep: 2
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Log in to GHCR
         if: github.event_name == 'push'
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Docker metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
           images: ${{ env.REGISTRY }}/${{ github.repository }}-${{ matrix.image }}
           tags: |
@@ -87,7 +164,7 @@ jobs:
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
 
       - name: Build and push (push only on main/tags; PRs build only)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
@@ -99,7 +176,7 @@ jobs:
 
       - name: Delete older package versions
         if: github.event_name == 'push'
-        uses: actions/delete-package-versions@v5
+        uses: actions/delete-package-versions@e5bc658cc4c965c472efe991f8beea3981499c55 # v5 (annotated tag: peeled commit)
         with:
           package-name: ${{ github.event.repository.name }}-${{ matrix.image }}
           package-type: container
@@ -112,7 +189,7 @@ jobs:
   pages:
     name: Publish frontend to GitHub Pages
     runs-on: ubuntu-latest
-    needs: test
+    needs: [test, frontend]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       pages: write
@@ -122,49 +199,25 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22.14.0'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      # Vendored CDN fallbacks must be byte-identical to the SRI-pinned cdnjs
-      # builds referenced by index.html — verify before publishing.
-      - name: Verify vendored libraries match pinned SRI hashes
+      - name: Install frontend build tools
         working-directory: frontend
-        run: |
-          check() {
-            file="$1"; expected="$2"
-            actual="sha384-$(openssl dgst -sha384 -binary "$file" | openssl base64 -A)"
-            if [ "$actual" != "$expected" ]; then
-              echo "::error::$file does not match its pinned SRI hash ($actual != $expected)"
-              exit 1
-            fi
-            echo "OK $file"
-          }
-          check vendor/jquery.min.js sha384-1H217gwSVyLSIfaLxHbE7dRb3v4mYCKbpQvzx0cegeju1MVsGrX5xXxAvs/HgeFs
-          check vendor/bootstrap.bundle.min.js sha384-ka7Sk0Gln4gmtz2MlQnikT1wXgYsOg+OMhuP+IlRH9sENBO0LRn5q+8nbTov4+1p
-          check vendor/angular.min.js sha384-quGekMf1ic6tIOn1GgLl0Pzra4ZkFyTcaDW3hZRjORqPQe3HnTKGl+lNPpuh7Lwv
+        run: npm ci
 
-      # Same generation as frontend/Containerfile stage 1 (pinned
-      # terser@5.46.1 / clean-css-cli@5.6.3 via frontend/package-lock.json);
-      # the .min.js/.min.css companions are not checked in, so they must be
-      # built here.
-      - name: Generate minified companions
-        working-directory: frontend
+      # Single source of truth (scripts/build-assets.js): generate the
+      # minified companions, then verify inline-CSS drift, JS syntax and
+      # vendored SRI hashes before publishing.
+      - name: Generate minified companions and verify assets
         run: |
-          npm ci --no-audit --no-fund
-          node_modules/.bin/terser js/disk.js --compress --mangle -o js/disk.min.js
-          node_modules/.bin/terser js/Ws.browser.js --compress --mangle -o js/Ws.browser.min.js
-          node_modules/.bin/cleancss -O2 css/app.css -o css/app.min.css
-
-      # The inlined <style> blocks in both pages are generated from
-      # css/icons.css + css/app.min.css — catch drift instead of shipping a
-      # stale hand-maintained copy.
-      - name: Check inline CSS blocks are in sync
-        run: node scripts/inline-css.js --check
+          npm run assets:build
+          npm run assets:check
 
       - name: Assemble static site
         run: |
@@ -184,11 +237,11 @@ jobs:
           test -f _site/vendor/bootstrap.bundle.min.js
           test -f _site/vendor/angular.min.js
 
-      - uses: actions/configure-pages@v5
+      - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
 
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
           path: _site
 
-      - uses: actions/deploy-pages@v4
+      - uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
         id: deployment
